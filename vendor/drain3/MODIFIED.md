@@ -1,0 +1,16 @@
+# Vendored from crates.io `drain3` 0.4.0 (Apache-2.0, Akshat Agarwal)
+
+Source: https://crates.io/crates/drain3/0.4.0 (repo commit 9d5e8e8).
+Modified by the oxidrain project. Every change is marked `oxidrain:` in the code.
+
+- `src/drain.rs`: `Drain::counter()`, `Drain::evicted()`, `Drain::touch(id)`, `Drain::reset_lru_to_id_order()`;
+  `evict_lru` tolerates orphan clusters (`leaf == NONE`).
+- `src/snapshot.rs`: `from_snapshot` accepts orphan clusters and snapshots with more
+  clusters than `max_clusters` (one eviction per new cluster afterwards).
+
+Generic parts of these changes should be offered upstream.
+- `src/pydigit.rs` (new, generated) + `src/tokenize.rs`: `has_numbers` uses Python `str.isdigit` semantics instead of `char::is_numeric` (1114 code points differed).
+- Stale ids: evicted ids stay listed in their leaf (`Node::stale`) until a new cluster is added to that leaf, as Drain3 does; `snapshot()` emits them and `from_snapshot` accepts them.
+- Unbounded state with id gaps (e.g. written by a bounded miner) loads in `sparse` mode, using the `by_id` map instead of `slot = id - 1`.
+- `Splitter` + `Drain::splitter()` + `Drain::train_split(text, ranges)`: tokenize on other threads, train on one (batch pipeline).
+- `Drain::evict(id, created)`: evict a given cluster (one LRU across several per-token-count miners); `created` purges the victim from the new cluster's leaf as Drain3's insert-time filtering does.

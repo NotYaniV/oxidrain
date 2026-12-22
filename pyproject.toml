@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "oxidrain"
+description = "Unofficial, independent, Drain3-compatible log template miner: same templates, safe state loading, no dependency pins, faster."
+readme = "README.md"
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt"]
+requires-python = ">=3.10"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
+    "Topic :: System :: Logging",
+]
+
+[project.urls]
+Repository = "https://github.com/NotYaniV/oxidrain"
+Issues = "https://github.com/NotYaniV/oxidrain/issues"
+
+[project.optional-dependencies]
+redis = ["redis>=3.5"]
+kafka = ["kafka-python>=2.0"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "oxidrain._core"
+features = ["pyo3/extension-module"]
+# Loghub logs are not ours to redistribute
+exclude = [{ path = "tests/parity/data/*", format = "sdist" }]

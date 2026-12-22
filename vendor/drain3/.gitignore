@@ -1,0 +1,5 @@
+/Cargo.lock
+/target
+.opencode/
+.sisyphus/run-continuation/
+project-recap.html

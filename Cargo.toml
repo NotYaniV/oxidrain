@@ -1,0 +1,28 @@
+[package]
+name = "oxidrain"
+version = "0.0.1-alpha.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "Drain3-compatible log template mining with a Rust core (Python extension)"
+repository = "https://github.com/NotYaniV/oxidrain"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Vendored fork of crates.io drain3 0.4.0; see vendor/drain3/MODIFIED.md.
+drain3 = { path = "vendor/drain3" }
+fancy-regex = "0.21"
+pyo3 = "0.30.1"
+regex = "1"
+regex-automata = "0.4"
+rustc-hash = "2"
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

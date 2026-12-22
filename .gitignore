@@ -1,0 +1,13 @@
+target/
+vendor/drain3/target/
+.venv/
+__pycache__/
+*.so
+*.pyd
+dist/
+.pytest_cache/
+.DS_Store
+.ref/
+# Loghub logs are licensed for research/academic use: fetched by scripts/fetch_loghub.sh, not redistributed
+tests/parity/data/*
+!tests/parity/data/Edge_2k.log

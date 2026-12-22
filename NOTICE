@@ -1,0 +1,13 @@
+oxidrain
+Copyright 2026 The oxidrain authors
+
+This product includes software from the following projects:
+
+* drain3 (Rust crate) 0.4.0, Copyright Akshat Agarwal, licensed under the
+  Apache License, Version 2.0. Vendored and modified in vendor/drain3; see
+  vendor/drain3/MODIFIED.md. https://github.com/akshatagarwl/drain3
+
+* Drain3 (Python), Copyright IBM Corp. and contributors, licensed under the
+  MIT License (full text in LICENSES/Drain3-MIT.txt). Python modules and tests
+  adapted from Drain3 keep their MIT headers.
+  https://github.com/logpai/Drain3
