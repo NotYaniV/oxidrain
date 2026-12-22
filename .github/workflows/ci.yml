@@ -16,18 +16,42 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         python: ["3.10", "3.14", "3.14t"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sh scripts/fetch_loghub.sh
       - run: python -m pip install . pytest
       - run: python -m pytest -q tests --ignore=tests/parity
+
+  # One runner for all versions: GitHub's macOS capacity is scarce
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: |
+            3.10
+            3.14t
+            3.14
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sh scripts/fetch_loghub.sh
+      - name: Test 3.10, 3.14 and 3.14t
+        run: |
+          for v in 3.10 3.14 3.14t; do
+            echo "== Python $v"
+            "python$v" -m venv "$RUNNER_TEMP/$v"
+            py="$RUNNER_TEMP/$v/bin/python"
+            "$py" -c "import sys, sysconfig; t = 't' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''; assert '%d.%d' % sys.version_info[:2] + t == '$v', sys.version"
+            "$py" -m pip install . pytest
+            "$py" -m pytest -q tests --ignore=tests/parity
+          done
 
   parity:
     strategy:
@@ -39,12 +63,12 @@ jobs:
           - { stack: r3, python: "3.13", deps: "jsonpickle>=4 cachetools>=8" }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
       - run: python -m pip install uv
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sh scripts/fetch_loghub.sh
       - name: Reference drain3 0.9.11
         env:
@@ -62,8 +86,8 @@ jobs:
   crate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: vendor/drain3
       - run: cargo test --manifest-path vendor/drain3/Cargo.toml

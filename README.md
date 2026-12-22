@@ -13,7 +13,7 @@ user bob logged in from 10.0.0.2     ─┴─►  user <*> logged in from <IP>
 
 oxidrain is an unofficial, independent project. It keeps Drain3's Python API and is tested line by line against the real drain3 0.9.11.
 
-> **Status: alpha.** Not on PyPI yet, and the API may change before 1.0.
+> **Status: alpha.** The API may change before 1.0.
 
 ## Benchmarks
 
@@ -34,13 +34,13 @@ Reproduce it with `sh scripts/fetch_loghub.sh`, `pip install drain3`, then `pyth
 
 ## Install
 
-You need Python 3.10+ and a [Rust toolchain](https://rustup.rs) (1.82+):
-
 ```sh
-pip install git+https://github.com/NotYaniV/oxidrain
+pip install oxidrain
 ```
 
-Redis and Kafka persistence need the `redis` and `kafka-python` packages. There are no other runtime dependencies.
+There are wheels for Python 3.10 to 3.14 and free-threaded 3.14, on Linux and macOS (x86-64 and ARM). Anywhere else, pip builds from source and needs a [Rust toolchain](https://rustup.rs) (1.82+).
+
+Redis and Kafka persistence are extras: `pip install "oxidrain[redis]"` or `"oxidrain[kafka]"`. There are no other runtime dependencies.
 
 ## Use
 
@@ -121,12 +121,12 @@ sh scripts/fetch_loghub.sh
 pytest tests --ignore=tests/parity
 ```
 
-The parity suite needs reference environments; see [tests/parity/README.md](tests/parity/README.md).
+The parity suite needs reference environments; see [tests/parity/README.md](https://github.com/NotYaniV/oxidrain/blob/main/tests/parity/README.md).
 
 ## Credits and licence
 
 - [Drain3](https://github.com/logpai/Drain3) by IBM and contributors (MIT): the original library. The Python layer here is adapted from it.
-- [drain3 crate](https://github.com/akshatagarwl/drain3) by Akshat Agarwal (Apache-2.0): the Rust algorithm this project builds on, vendored with [changes](vendor/drain3/MODIFIED.md).
+- [drain3 crate](https://github.com/akshatagarwl/drain3) by Akshat Agarwal (Apache-2.0): the Rust algorithm this project builds on, vendored with [changes](https://github.com/NotYaniV/oxidrain/blob/main/vendor/drain3/MODIFIED.md).
 - [Loghub](https://github.com/logpai/loghub): the test and benchmark logs, downloaded rather than redistributed.
 
-oxidrain is licensed under Apache-2.0. Files adapted from Drain3 stay under MIT. See [NOTICE](NOTICE).
+oxidrain is licensed under Apache-2.0. Files adapted from Drain3 stay under MIT. See [NOTICE](https://github.com/NotYaniV/oxidrain/blob/main/NOTICE).
