@@ -54,6 +54,15 @@ impl Interner {
         }
     }
 
+    /// oxidrain: token by id (empty for free ids).
+    pub(crate) fn names(&self) -> Vec<&str> {
+        let mut names = vec![""; self.refs.len()];
+        for (name, &id) in &self.map {
+            names[id as usize] = name;
+        }
+        names
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()

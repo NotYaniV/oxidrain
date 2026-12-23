@@ -49,7 +49,7 @@ mod snapshot;
 mod tokenize;
 
 pub use config::{Config, Error, MaskingInstruction, Search};
-pub use drain::{Change, Cluster, ClusterId, Drain, Param, Parsed, Splitter, Trained}; // oxidrain: Splitter
+pub use drain::{Change, Cluster, ClusterId, Drain, Guess, Param, Parsed, Trained}; // oxidrain: Guess
 pub use snapshot::{Snapshot, SnapshotCluster, SnapshotNode, SNAPSHOT_VERSION};
 
 #[cfg(doctest)]

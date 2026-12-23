@@ -9,12 +9,11 @@ mod miner;
 
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
-use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use drain3::{Change, Config, Search};
-use miner::{Miner, TreeNodes};
+use drain3::{Change, Cluster, ClusterId, Config, Guess, Search};
+use miner::{Export, TreeNodes};
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -23,81 +22,121 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 /// (size, template) of a cluster.
 type ClusterInfo = (u64, String);
-/// Full state for the snapshot codec: (counter, roots [(token_count, node)], nodes,
-/// clusters [(id, size, template)] by ascending id, LRU-first ids or None if unbounded).
-type Export = (u64, Vec<(usize, u32)>, TreeNodes, Vec<(u64, u64, String)>, Option<Vec<u64>>);
 
 /// Miner state behind the lock: the crate miner plus binding-side caches.
 struct State {
-    d: Miner,
-    /// Template str per live cluster id, so unchanged lines return a shared str (no copy).
-    tcache: FxHashMap<u64, Py<PyString>>,
+    d: drain3::Drain,
+    /// Template str by cluster slot, so unchanged lines return a shared str (no copy).
+    templates: Vec<Option<Py<PyString>>>,
     /// Ids that have a live Python LogCluster proxy; their (size, template) is kept on eviction.
     watched: FxHashSet<u64>,
-    grave: FxHashMap<u64, (u64, String)>,
+    grave: FxHashMap<u64, ClusterInfo>,
 }
 
-impl Deref for State {
-    type Target = Miner;
-    fn deref(&self) -> &Miner {
-        &self.d
-    }
+fn info(c: &Cluster) -> ClusterInfo {
+    (c.size(), c.template().to_string())
 }
 
 impl State {
-    fn new(d: Miner) -> Self {
-        Self { d, tcache: FxHashMap::default(), watched: FxHashSet::default(), grave: FxHashMap::default() }
+    fn new(d: drain3::Drain) -> Self {
+        Self { d, templates: Vec::new(), watched: FxHashSet::default(), grave: FxHashMap::default() }
     }
 
-    /// Train and keep the caches right. Every training path goes through here or `train_split`.
-    fn train(&mut self, masked: &str) -> (u64, Change) {
-        let t = self.d.train(masked);
-        self.after(t)
+    fn cluster(&self, id: u64) -> Option<&Cluster> {
+        self.d.cluster(ClusterId::new(id)?)
     }
 
-    /// Tokenized lines, shards trained in parallel. No evictions happen on the parallel path;
-    /// on the sequential fallback each line goes through `after`.
-    fn train_batch(&mut self, items: &[(&str, &[(u32, u32)])], threads: usize) -> Vec<u64> {
-        let mut out = Vec::with_capacity(items.len());
-        let (res, evicted) = self.d.train_batch(items, threads);
-        for (eid, e) in evicted {
-            self.tcache.remove(&eid);
-            if self.watched.contains(&eid) {
-                self.grave.insert(eid, (e.size(), e.template().to_string()));
+    /// Train and keep the caches right: (cluster slot, change). An evicted cluster's slot goes to
+    /// the new cluster, so clearing the trained slot covers both.
+    #[inline]
+    fn train(&mut self, masked: &str) -> (u32, Change) {
+        let (slot, change) = self.d.train_slot(masked);
+        if !matches!(change, Change::Unchanged) {
+            if let Some(t) = self.templates.get_mut(slot as usize) {
+                *t = None;
+            }
+            if let Some(e) = self.d.evicted() {
+                let id = e.id().get();
+                if self.watched.contains(&id) {
+                    self.grave.insert(id, info(e));
+                }
             }
         }
-        for (id, change) in res {
-            if !matches!(change, Change::Unchanged) {
-                self.tcache.remove(&id);
+        (slot, change)
+    }
+
+    #[inline]
+    fn template<'py>(&mut self, py: Python<'py>, slot: u32) -> Bound<'py, PyString> {
+        let at = slot as usize;
+        if self.templates.len() <= at {
+            self.templates.resize_with(at + 1, || None);
+        }
+        let d = &self.d;
+        self.templates[at]
+            .get_or_insert_with(|| PyString::new(py, d.cluster_at(slot).template()).unbind())
+            .bind(py)
+            .clone()
+    }
+
+    /// Train masked lines in order; cluster id per line. Same result as calling `train` in a
+    /// loop, but most lines only pay for `commit`: `guesses` holds, per block of `texts`, what
+    /// other threads worked out against the state at the last `begin_guesses`.
+    fn train_guessed(&mut self, texts: &[&[Cow<'_, str>]], mut guesses: Vec<Vec<Option<Guess>>>, threads: usize) -> Vec<u64> {
+        let total: usize = texts.iter().map(|t| t.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        // Lines trained the slow way since the last round of guesses, and how many to accept
+        // before a new round pays off (it doubles, so a log that never settles wastes little).
+        let (mut slow, mut limit) = (0, 1024);
+        let mut from = 0; // block of guesses[0]
+        for (b, block) in texts.iter().enumerate() {
+            if slow >= limit && total - out.len() >= 4 * BLOCK {
+                self.d.begin_guesses();
+                guesses = guess_all(&self.d, &texts[b..], threads);
+                (from, slow, limit) = (b, 0, limit * 2);
             }
-            out.push(id);
+            let known = guesses.get(b - from).map_or(&[][..], |g| g);
+            for (j, text) in block.iter().enumerate() {
+                let slot = match known.get(j).copied().flatten() {
+                    Some(g) if self.d.commit(g) => g.slot(),
+                    _ => {
+                        slow += 1;
+                        self.train(text).0
+                    }
+                };
+                out.push(self.d.cluster_at(slot).id().get());
+            }
         }
         out
     }
+}
 
-    fn after(&mut self, t: (u64, Change)) -> (u64, Change) {
-        let (id, change) = t;
-        if !matches!(change, Change::Unchanged) {
-            self.tcache.remove(&id);
-        }
-        if let Some((eid, e)) = self.d.evicted() {
-            self.tcache.remove(&eid);
-            if self.watched.contains(&eid) {
-                self.grave.insert(eid, (e.size(), e.template().to_string()));
-            }
-        }
-        (id, change)
-    }
+/// Lines per unit of work in `add_many`.
+const BLOCK: usize = 1024;
 
-    fn template<'py>(&mut self, py: Python<'py>, id: u64) -> Bound<'py, PyString> {
-        if let Some(t) = self.tcache.get(&id) {
-            return t.bind(py).clone();
+/// `f(scratch, i)` for i in 0..n on up to `threads` threads, each with its own `scratch`.
+/// Scoped threads, no pool: fork-safe.
+fn parallel<T: Send + Sync, S>(n: usize, threads: usize, scratch: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) -> T + Sync) -> Vec<T> {
+    let out: Vec<OnceLock<T>> = (0..n).map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut s = scratch();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(cell) = out.get(i) else { break };
+            let _ = cell.set(f(&mut s, i));
         }
-        let c = self.d.cluster(id).expect("live cluster");
-        let t = PyString::new(py, c.template());
-        self.tcache.insert(id, t.clone().unbind());
-        t
-    }
+    };
+    std::thread::scope(|sc| {
+        for _ in 1..threads.min(n) {
+            sc.spawn(work);
+        }
+        work();
+    });
+    out.into_iter().map(|c| c.into_inner().expect("every item done")).collect()
+}
+
+fn guess_all(d: &drain3::Drain, texts: &[&[Cow<'_, str>]], threads: usize) -> Vec<Vec<Option<Guess>>> {
+    parallel(texts.len(), threads, Vec::new, |hints, b| texts[b].iter().map(|t| d.guess(t, hints)).collect())
 }
 
 fn change_str(change: Change) -> &'static str {
@@ -108,12 +147,12 @@ fn change_str(change: Change) -> &'static str {
     }
 }
 
-/// One block of `add_many` input, masked and tokenized by a worker. `texts[j]` is None when the
-/// line needs the Python fallback; its tokens are `ranges[starts[j]..starts[j + 1]]`.
-struct Block<'a> {
-    texts: Vec<Option<Cow<'a, str>>>,
-    starts: Vec<u32>,
-    ranges: Vec<(u32, u32)>,
+fn change_pystr(py: Python<'_>, change: Change) -> &Bound<'_, PyString> {
+    match change {
+        Change::Created => intern!(py, "cluster_created"),
+        Change::TemplateChanged => intern!(py, "cluster_template_changed"),
+        Change::Unchanged => intern!(py, "none"),
+    }
 }
 
 /// How `add_dict`/`add_many` mask raw lines. Set once by TemplateMiner.
@@ -225,7 +264,7 @@ impl Drain {
             parametrize_numeric_tokens,
             masking: Vec::new(),
         };
-        let core = Miner::new(cfg).map_err(PyValueError::new_err)?;
+        let core = drain3::Drain::new(cfg).map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
             core: RwLock::new(State::new(core)),
             masking: OnceLock::new(),
@@ -246,13 +285,13 @@ impl Drain {
     fn add_dict<'py>(&self, py: Python<'py>, line: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyDict>> {
         let masked = self.mask_one(line)?;
         let mut st = self.write()?;
-        let (id, change) = st.train(&masked);
-        let size = st.d.cluster(id).expect("live").size();
-        let template = st.template(py, id);
-        let count = st.d.len();
+        let (slot, change) = st.train(&masked);
+        let c = st.d.cluster_at(slot);
+        let (id, size, count) = (c.id().get(), c.size(), st.d.len());
+        let template = st.template(py, slot);
         drop(st);
         let d = PyDict::new(py);
-        d.set_item(intern!(py, "change_type"), PyString::intern(py, change_str(change)))?;
+        d.set_item(intern!(py, "change_type"), change_pystr(py, change))?;
         d.set_item(intern!(py, "cluster_id"), id)?;
         d.set_item(intern!(py, "cluster_size"), size)?;
         d.set_item(intern!(py, "template_mined"), template)?;
@@ -262,9 +301,8 @@ impl Drain {
 
     /// Train raw lines in order; cluster id per line. Same result as a loop of `add_dict`
     /// (if the Python fallback raises, the lines before the failing one are trained).
-    /// Threads mask and tokenize all lines, the Python fallback runs here for lines Rust could
-    /// not mask exactly, then shards train in parallel (`Miner::train_batch`). Scoped threads,
-    /// no pool: fork-safe.
+    /// Threads mask every line and guess its cluster against the current state; this thread then
+    /// commits the guesses in order, retraining lines whose guess an earlier line made stale.
     // stays attached (the Python fallback needs it); on GIL builds other Python
     // threads wait for the chunk. Detach around the Rust stages if that matters.
     fn add_many(&self, lines: Vec<Bound<'_, PyString>>) -> PyResult<Vec<u64>> {
@@ -272,82 +310,63 @@ impl Drain {
         let py_only = m.is_some_and(|m| m.py_only);
         let strs: Vec<Option<&str>> = lines.iter().map(|l| l.to_str().ok().filter(|_| !py_only)).collect();
         let rust = m.and_then(|m| m.rust.as_ref()).map(|r| r.get());
-        let sp = self.read()?.splitter().clone();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        const BLK: usize = 1024;
-        let nblk = strs.len().div_ceil(BLK);
-        let blocks: Vec<OnceLock<Block<'_>>> = (0..nblk).map(|_| OnceLock::new()).collect();
-        let next = AtomicUsize::new(0);
-        let work = || {
-            let mut caches = None;
-            loop {
-                let b = next.fetch_add(1, Ordering::Relaxed);
-                if b >= nblk {
-                    break;
-                }
-                let part = &strs[b * BLK..(b * BLK + BLK).min(strs.len())];
-                let mut blk = Block { texts: Vec::with_capacity(part.len()), starts: vec![0], ranges: Vec::new() };
-                for s in part {
-                    let masked = match (s, rust) {
-                        (Some(s), Some(r)) => r.apply_with(s, caches.get_or_insert_with(|| r.caches())),
-                        (Some(s), None) => Some(Cow::Borrowed(*s)),
-                        (None, _) => None,
-                    };
-                    blk.texts.push(masked.map(|t| sp.split(t, &mut blk.ranges)));
-                    blk.starts.push(blk.ranges.len() as u32);
-                }
-                let _ = blocks[b].set(blk);
-            }
-        };
-        std::thread::scope(|sc| {
-            for _ in 1..threads.min(nblk) {
-                sc.spawn(work);
-            }
-            work();
-        });
-        let blocks: Vec<Block<'_>> = blocks.into_iter().map(|c| c.into_inner().expect("every block done")).collect();
-        // Python fallback, in input order; stop at the first error.
-        let mut fb: Vec<(Cow<'static, str>, Vec<(u32, u32)>)> = Vec::new();
+        let blocks: Vec<&[Option<&str>]> = strs.chunks(BLOCK).collect();
+
+        let mut st = self.write()?;
+        st.d.begin_guesses();
+        let d = &st.d;
+        #[allow(clippy::type_complexity)]
+        let done: Vec<(Vec<Option<Cow<'_, str>>>, Vec<Option<Guess>>)> = parallel(
+            blocks.len(),
+            threads,
+            || (rust.map(|r| r.caches()), Vec::new()),
+            |(caches, hints), b| {
+                blocks[b]
+                    .iter()
+                    .map(|s| {
+                        let masked = match (s, rust, caches.as_mut()) {
+                            (Some(s), Some(r), Some(c)) => r.apply_with(s, c),
+                            (Some(s), _, _) => Some(Cow::Borrowed(*s)),
+                            (None, _, _) => None,
+                        };
+                        let guess = masked.as_ref().and_then(|t| d.guess(t, hints));
+                        (masked, guess)
+                    })
+                    .unzip()
+            },
+        );
+        let (texts, mut guesses): (Vec<_>, Vec<_>) = done.into_iter().unzip();
+        // Python fallback, in input order; stop at the first error. It can run any code, so not
+        // under the lock; the state may change meanwhile, which voids the guesses.
         let mut err = None;
-        'outer: for (b, blk) in blocks.iter().enumerate() {
-            for (j, t) in blk.texts.iter().enumerate() {
-                if t.is_none() {
-                    match self.mask_one_fallback(&lines[b * BLK + j]) {
-                        Ok(masked) => {
-                            let mut r = Vec::new();
-                            let text = sp.split(masked, &mut r);
-                            fb.push((text, r));
-                        }
-                        Err(e) => {
-                            err = Some((b * BLK + j, e));
-                            break 'outer;
-                        }
-                    }
+        if texts.iter().flatten().any(|t| t.is_none()) {
+            drop(st);
+            guesses.clear();
+            let mut full: Vec<Vec<Cow<'_, str>>> = Vec::with_capacity(texts.len());
+            'outer: for (b, block) in texts.into_iter().enumerate() {
+                full.push(Vec::with_capacity(block.len()));
+                for (j, t) in block.into_iter().enumerate() {
+                    let t = match t {
+                        Some(t) => t,
+                        None => match self.mask_one_fallback(&lines[b * BLOCK + j]) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                err = Some(e);
+                                break 'outer;
+                            }
+                        },
+                    };
+                    full[b].push(t);
                 }
             }
+            let full: Vec<&[Cow<'_, str>]> = full.iter().map(|b| &b[..]).collect();
+            let ids = self.write()?.train_guessed(&full, guesses, threads);
+            return err.map_or(Ok(ids), Err);
         }
-        let n = err.as_ref().map_or(strs.len(), |e| e.0);
-        let mut fbi = fb.iter();
-        let mut items: Vec<(&str, &[(u32, u32)])> = Vec::with_capacity(n);
-        for blk in &blocks {
-            for (j, t) in blk.texts.iter().enumerate() {
-                if items.len() == n {
-                    break;
-                }
-                items.push(match t {
-                    Some(t) => (t.as_ref(), &blk.ranges[blk.starts[j] as usize..blk.starts[j + 1] as usize]),
-                    None => {
-                        let (t, r) = fbi.next().expect("one per fallback line");
-                        (t.as_ref(), r.as_slice())
-                    }
-                });
-            }
-        }
-        let ids = self.write()?.train_batch(&items, threads);
-        match err {
-            Some((_, e)) => Err(e),
-            None => Ok(ids),
-        }
+        let full: Vec<Vec<Cow<'_, str>>> = texts.into_iter().map(|b| b.into_iter().flatten().collect()).collect();
+        let full: Vec<&[Cow<'_, str>]> = full.iter().map(|b| &b[..]).collect();
+        Ok(st.train_guessed(&full, guesses, threads))
     }
 
     /// A proxy for `id` exists: keep its values if it is evicted.
@@ -373,69 +392,71 @@ impl Drain {
     /// is (id, size, template) of a cluster evicted by this call, or None.
     fn add(&self, masked: &str) -> PyResult<(u64, &'static str, u64, String, Option<(u64, u64, String)>)> {
         let mut st = self.write()?;
-        let (id, change) = st.train(masked);
-        let c = st.d.cluster(id).expect("trained cluster is live");
-        let (size, template) = (c.size(), c.template().to_string());
-        let evicted = st.d.evicted().map(|(eid, e)| (eid, e.size(), e.template().to_string()));
-        Ok((id, change_str(change), size, template, evicted))
+        let (slot, change) = st.train(masked);
+        let c = st.d.cluster_at(slot);
+        let (size, template) = info(c);
+        let evicted = st.d.evicted().map(|e| (e.id().get(), e.size(), e.template().to_string()));
+        Ok((c.id().get(), change_str(change), size, template, evicted))
     }
 
     /// Match an already-masked line without training. Never touches the LRU.
     #[pyo3(name = "match", signature = (masked, full_search_strategy = "never"))]
     fn match_(&self, masked: &str, full_search_strategy: &str) -> PyResult<Option<u64>> {
         let s = search(full_search_strategy)?;
-        Ok(self.read()?.find(masked, s))
+        Ok(self.read()?.d.find_with(masked, s).map(ClusterId::get))
     }
 
     /// (size, template) for a live cluster, else None. Never touches the LRU.
     fn cluster(&self, id: u64) -> PyResult<Option<ClusterInfo>> {
-        Ok(self.read()?.cluster(id).map(|c| (c.size(), c.template().to_string())))
+        Ok(self.read()?.cluster(id).map(info))
     }
 
     /// Live cluster ids in ascending order (Drain3's `id_to_cluster` insertion order).
     fn ids(&self) -> PyResult<Vec<u64>> {
-        Ok(self.read()?.ids())
+        let mut ids: Vec<u64> = self.read()?.d.clusters().map(|c| c.id().get()).collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// Mark `id` most recently used (a Drain3 `cache[id]` read).
     fn touch(&self, id: u64) -> PyResult<()> {
-        self.write()?.d.touch(id);
+        if let Some(id) = ClusterId::new(id) {
+            self.write()?.d.touch(id);
+        }
         Ok(())
     }
 
     /// Drain3's LRU after iterating `id_to_cluster.values()`: ascending id order.
     fn reset_lru(&self) -> PyResult<()> {
-        self.write()?.d.reset_lru();
+        self.write()?.d.reset_lru_to_id_order();
         Ok(())
     }
 
     /// Tokens exactly as training splits them (no masking).
     fn tokenize(&self, line: &str) -> PyResult<Vec<String>> {
-        Ok(self.read()?.tokenize(line))
+        Ok(self.read()?.d.tokenize(line))
     }
 
     /// Drain3's `clusters_counter`: clusters ever created (eviction does not decrement).
     #[getter]
     fn counter(&self) -> PyResult<u64> {
-        Ok(self.read()?.counter())
+        Ok(self.read()?.d.counter())
     }
 
     /// Prefix tree in Drain3's dict insertion order: (roots, nodes), see `tree_of`.
     fn tree(&self) -> PyResult<(Vec<(usize, u32)>, TreeNodes)> {
-        let (roots, nodes, _, _) = self.read()?.export();
+        let (_, roots, nodes, _, _) = miner::export(&self.read()?.d);
         Ok((roots, nodes))
     }
 
     /// Sum of cluster sizes (Drain3's `get_total_cluster_size`, without its LRU touches).
     fn total_size(&self) -> PyResult<u64> {
-        Ok(self.read()?.total_size())
+        Ok(self.read()?.d.clusters().map(Cluster::size).sum())
     }
 
     /// Full state for the snapshot writer, taken under one read lock.
     fn export(&self) -> PyResult<Export> {
-        let d = self.read()?;
-        let (roots, nodes, clusters, lru_first) = d.export();
-        Ok((d.counter(), roots, nodes, clusters, lru_first))
+        Ok(miner::export(&self.read()?.d))
     }
 
     /// Replace the whole state (snapshot reader). Keeps this miner's config: config wins
@@ -451,15 +472,15 @@ impl Drain {
         nodes: TreeNodes,
         clusters: Vec<(u64, u64, String)>,
     ) -> PyResult<()> {
-        let cfg = self.read()?.config().clone();
-        let built = py.detach(move || Miner::load(cfg, counter, roots, nodes, clusters));
+        let cfg = self.read()?.d.config().clone();
+        let built = py.detach(move || miner::load(cfg, counter, roots, nodes, clusters));
         let new = built.map_err(PyValueError::new_err)?;
         *self.write()? = State::new(new);
         Ok(())
     }
 
     fn __len__(&self) -> PyResult<usize> {
-        Ok(self.read()?.len())
+        Ok(self.read()?.d.len())
     }
 }
 

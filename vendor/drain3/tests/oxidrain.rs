@@ -153,16 +153,112 @@ fn native_train_throughput() {
     println!("native train: {} lines, {:.0} lines/s, {:.0} ns/line", lines.len(), lines.len() as f64 / best, best * 1e9 / lines.len() as f64);
 }
 
-/// oxidrain: train_split on Splitter output equals train on the raw line.
+/// Deterministic pseudo-random lines from a small vocabulary: many merges, creations and
+/// evictions, and leaves long enough to be indexed.
+fn noisy_lines(n: usize, vocab: u64, seed: u64) -> Vec<String> {
+    let mut x = seed;
+    let mut next = |m: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) % m
+    };
+    (0..n)
+        .map(|_| {
+            let len = 1 + next(5);
+            let toks: Vec<String> = (0..len)
+                .map(|i| match next(10) {
+                    0 => "<*>".to_string(),
+                    1 => format!("n{}", next(vocab)),
+                    _ => format!("{}{}", (b'a' + (next(vocab) % 26) as u8) as char, "x".repeat((next(vocab) / 26 + i) as usize % 20)),
+                })
+                .collect();
+            toks.join(" ")
+        })
+        .collect()
+}
+
+fn noisy_configs() -> Vec<Config> {
+    let mut out = Vec::new();
+    for (sim_threshold, depth, max_clusters) in
+        [(0.4, 4, None), (0.7, 5, None), (0.0, 4, None), (1.0, 3, None), (0.5, 4, NonZeroUsize::new(40)), (0.9, 6, NonZeroUsize::new(300))]
+    {
+        out.push(Config { sim_threshold, depth, max_clusters, max_children: 12, ..Config::default() });
+    }
+    out
+}
+
+/// Guessing a block of lines against one state, then committing in order, equals training.
 #[test]
-fn train_split_matches_train() {
-    let cfg = drain3::Config { extra_delimiters: vec!["_".into(), "=".into()], ..drain3::Config::default() };
-    let (mut a, mut b) = (drain3::Drain::new(cfg.clone()).unwrap(), drain3::Drain::new(cfg).unwrap());
-    let sp = b.splitter();
-    for l in ["a_b=c d 1", "a_b=c  d 2", "x\u{1c}y z", "", "   ", "a_b=c e 3", "é_ü x"] {
-        let mut r = Vec::new();
-        let text = sp.split(std::borrow::Cow::Borrowed(l), &mut r);
-        let (ta, tb) = (a.train(l), b.train_split(&text, &r));
-        assert_eq!((ta.cluster_id, ta.change), (tb.cluster_id, tb.change), "{l:?}");
+fn guess_and_commit_equal_train() {
+    let mut hits = 0;
+    for (k, cfg) in noisy_configs().into_iter().enumerate() {
+        let lines = noisy_lines(6000, 60, 99 + k as u64);
+        let (mut a, mut b) = (Drain::new(cfg.clone()).unwrap(), Drain::new(cfg).unwrap());
+        for block in lines.chunks(97) {
+            b.begin_guesses();
+            let mut hints = Vec::new();
+            let guesses: Vec<_> = block.iter().map(|l| b.guess(l, &mut hints)).collect();
+            for (l, g) in block.iter().zip(guesses) {
+                let t = a.train(l);
+                let got = match g.filter(|&g| b.commit(g)) {
+                    Some(g) => {
+                        hits += 1;
+                        (b.cluster_at(g.slot()).id(), Change::Unchanged)
+                    }
+                    None => {
+                        let t = b.train(l);
+                        (t.cluster_id, t.change)
+                    }
+                };
+                assert_eq!((t.cluster_id, t.change), got, "config {k}: {l:?}");
+            }
+        }
+        assert_eq!(a.snapshot(), b.snapshot(), "config {k}");
+    }
+    assert!(hits > 5000, "only {hits} guesses held");
+}
+
+/// Training equals a direct transcription of Drain3's `fast_match` over the whole leaf.
+#[test]
+fn best_match_equals_brute_force() {
+    for (k, cfg) in noisy_configs().into_iter().enumerate() {
+        let th = cfg.sim_threshold;
+        let mut d = Drain::new(cfg).unwrap();
+        let mut longest = 0;
+        for l in noisy_lines(3000, 400, 7 + k as u64) {
+            let toks: Vec<&str> = l.split(' ').collect();
+            let snap = (d.counter() % 7 == 0).then(|| d.snapshot()); // slow, so sampled
+            let t = d.train(&l);
+            let Some(snap) = snap else { continue };
+            let Some(&(_, root)) = snap.roots.iter().find(|r| r.0 == toks.len()) else { continue };
+            let mut node = Some(root);
+            for tok in &toks[..(snap.config.depth - 3).min(toks.len() - 1)] {
+                let n = &snap.nodes[node.unwrap() as usize];
+                node = n.children.iter().find(|c| c.0 == *tok).map(|c| c.1).or(n.wildcard);
+                if node.is_none() {
+                    break;
+                }
+            }
+            let ids = node.map_or(&[][..], |n| &snap.nodes[n as usize].clusters[..]);
+            longest = longest.max(ids.len());
+            let (mut best, mut max_sim, mut max_params) = (None, -1.0, -1i64);
+            for id in ids {
+                let Some(c) = snap.clusters.iter().find(|c| c.id == *id) else { continue };
+                let tpl: Vec<&str> = c.template.split(' ').collect();
+                let params = tpl.iter().filter(|t| **t == "<*>").count() as i64;
+                let same = tpl.iter().zip(&toks).filter(|(a, b)| **a != "<*>" && a == b).count();
+                let sim = same as f64 / toks.len() as f64;
+                if sim > max_sim || (sim == max_sim && params > max_params) {
+                    (best, max_sim, max_params) = (Some(*id), sim, params);
+                }
+            }
+            let expect = best.filter(|_| max_sim >= th);
+            let got = (t.change != Change::Created).then_some(t.cluster_id.get());
+            assert_eq!(got, expect, "config {k}: {l:?}");
+        }
+        if k == 1 {
+            assert!(longest > 100, "leaves too short ({longest}) to use the index");
+        }
     }
 }
