@@ -34,6 +34,8 @@ pub(crate) fn has_numbers(s: &str) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct Separators {
     ascii: [bool; 128],
+    /// oxidrain: the ASCII extra delimiters.
+    extra: Vec<u8>,
     /// No extra delimiters: whitespace only, eligible for the SWAR scan.
     plain: bool,
     other: Vec<char>,
@@ -72,6 +74,7 @@ impl Separators {
         let plain =
             (0u8..128).all(|b| ascii[b as usize] == is_space(b as char)) && other.is_empty();
         Self {
+            extra: (0..128).filter(|&b| ascii[b as usize] && !is_space(b as char)).collect(),
             ascii,
             plain,
             other,
@@ -91,6 +94,10 @@ impl Separators {
     /// Split `text` into tokens.
     #[inline]
     pub(crate) fn split<'t>(&self, text: &'t str, out: &mut Tokens<'t>) {
+        if text.is_ascii() {
+            split_ascii(text, &self.extra, out);
+            return;
+        }
         if self.plain {
             split_whitespace(text, out);
             return;
@@ -169,68 +176,59 @@ fn space_at(text: &str, i: usize) -> Option<usize> {
     is_space(c).then(|| c.len_utf8())
 }
 
-/// High bit of each byte of `x` (all bytes ASCII) that is `>= n` (`n <= 0x80`).
+/// oxidrain: bit per byte of `chunk` (all ASCII) that is Python whitespace (`\t..=\r`,
+/// `\x1c..=\x1f`, space) or in `extra`. Plain loops that compile to SIMD compares.
 #[inline(always)]
-fn ge(x: u64, n: u8) -> u64 {
-    ((x | HIGHS).wrapping_sub(ONES * n as u64)) & HIGHS
+fn separator_bits(chunk: &[u8; 64], extra: &[u8]) -> u64 {
+    let mut flags = [0u8; 64];
+    for (f, &b) in flags.iter_mut().zip(chunk) {
+        *f = u8::from(b.wrapping_sub(0x09) <= 4) | u8::from(b.wrapping_sub(0x1c) <= 4);
+    }
+    for &e in extra {
+        for (f, &b) in flags.iter_mut().zip(chunk) {
+            *f |= u8::from(b == e);
+        }
+    }
+    // Each multiplication gathers eight 0/1 bytes into the top byte.
+    flags.chunks_exact(8).enumerate().fold(0, |m, (i, w)| {
+        let w = u64::from_le_bytes(w.try_into().expect("8 bytes"));
+        m | (w.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i)
+    })
 }
 
-/// High bit of each byte of `x` (all bytes ASCII) that is Python whitespace:
-/// `\t..=\r`, `\x1c..=\x1f`, space.
-#[inline(always)]
-fn ascii_space_mask(x: u64) -> u64 {
-    let le_space = !ge(x, 0x21) & HIGHS;
-    le_space & (ge(x, 0x1c) | (ge(x, 0x09) & !ge(x, 0x0e)))
-}
-
-/// [`split_whitespace`] for ASCII text: token boundaries come from 8-byte
-/// whitespace masks instead of a byte-by-byte scan.
+/// Split ASCII text at whitespace and `extra` bytes, 64 bytes at a time.
 #[inline]
-fn split_ascii<'t>(text: &'t str, out: &mut Tokens<'t>) {
+fn split_ascii<'t>(text: &'t str, extra: &[u8], out: &mut Tokens<'t>) {
     out.clear();
-    let b = text.as_bytes();
-    let n = b.len();
-    // High bit of byte 7 of the previous word: was the previous byte whitespace?
-    let mut prev_ws = HIGHS;
-    let mut start = 0;
+    let mut start = None;
     let mut base = 0;
-    while base < n {
-        let w = if base + 8 <= n {
-            u64::from_le_bytes(b[base..base + 8].try_into().expect("8 bytes"))
-        } else {
-            let mut pad = [b' '; 8];
-            pad[..n - base].copy_from_slice(&b[base..]);
-            u64::from_le_bytes(pad)
-        };
-        let ws = ascii_space_mask(w);
-        // Whitespace flag of the byte before each byte.
-        let before = (ws << 8) | (prev_ws >> 56);
-        let mut edges = (!ws & HIGHS & before) | (ws & !before & HIGHS);
+    let mut chunks = text.as_bytes().chunks_exact(64);
+    let mut step = |chunk: &[u8; 64]| {
+        let word = !separator_bits(chunk, extra);
+        // Where a token starts or ends, compared with the byte before.
+        let mut edges = word ^ (word << 1 | u64::from(start.is_some()));
         while edges != 0 {
-            let bit = edges.trailing_zeros();
-            let at = base + (bit / 8) as usize;
-            if ws & (1u64 << bit) == 0 {
-                start = at;
-            } else if at <= n {
-                out.push(&text[start..at.min(n)]);
+            let at = base + edges.trailing_zeros() as usize;
+            match start.take() {
+                Some(s) => out.push(&text[s..at]),
+                None => start = Some(at),
             }
             edges &= edges - 1;
         }
-        prev_ws = ws;
-        base += 8;
+        base += 64;
+    };
+    for chunk in &mut chunks {
+        step(chunk.try_into().expect("64 bytes"));
     }
-    if prev_ws >> 63 == 0 {
-        out.push(&text[start..]);
-    }
+    let rest = chunks.remainder();
+    let mut last = [b' '; 64];
+    last[..rest.len()].copy_from_slice(rest);
+    step(&last); // ends an open token, if only by padding
 }
 
 /// Python `str.split()` with no arguments, skipping 8 token bytes at a time.
 #[inline]
 fn split_whitespace<'t>(text: &'t str, out: &mut Tokens<'t>) {
-    if text.is_ascii() {
-        split_ascii(text, out);
-        return;
-    }
     out.clear();
     let b = text.as_bytes();
     let n = b.len();
@@ -398,7 +396,21 @@ mod tests {
     }
 
     #[test]
-    fn swar_split_matches_reference() {
+    fn split_with_delimiters_matches_reference() {
+        let seps = Separators::new(&["_".into(), "=".into(), "é".into()]);
+        let is_sep = |c: char| is_space(c) || "_=é".contains(c);
+        for len in 0..200usize {
+            for step in 1..12 {
+                let s: String = (0..len).map(|i| ["ab_ c=d", "x\u{1c}y__z", "é=ü "][i / 90].chars().cycle().nth(i * step).unwrap()).collect();
+                let mut out = Tokens::new();
+                seps.split(&s, &mut out);
+                assert_eq!(out.to_vec(), s.split(is_sep).filter(|t| !t.is_empty()).collect::<Vec<_>>(), "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_matches_reference() {
         let seps = Separators::new(&[]);
         let cases = [
             "",

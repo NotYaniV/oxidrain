@@ -4,6 +4,7 @@
 //! The Python facade (`oxidrain.drain`, `oxidrain.template_miner`) builds Drain3's
 //! public API on top of this. Masking is done outside the crate (`masking = []`).
 
+mod ascii;
 mod mask;
 mod miner;
 
@@ -26,8 +27,9 @@ type ClusterInfo = (u64, String);
 /// Miner state behind the lock: the crate miner plus binding-side caches.
 struct State {
     d: drain3::Drain,
-    /// Template str by cluster slot, so unchanged lines return a shared str (no copy).
-    templates: Vec<Option<Py<PyString>>>,
+    /// By cluster slot: `add_dict`'s result for an unchanged line, and its cluster count. The
+    /// next line of the cluster gets a copy with the numbers updated.
+    results: Vec<Option<(Py<PyDict>, usize)>>,
     /// Ids that have a live Python LogCluster proxy; their (size, template) is kept on eviction.
     watched: FxHashSet<u64>,
     grave: FxHashMap<u64, ClusterInfo>,
@@ -39,7 +41,7 @@ fn info(c: &Cluster) -> ClusterInfo {
 
 impl State {
     fn new(d: drain3::Drain) -> Self {
-        Self { d, templates: Vec::new(), watched: FxHashSet::default(), grave: FxHashMap::default() }
+        Self { d, results: Vec::new(), watched: FxHashSet::default(), grave: FxHashMap::default() }
     }
 
     fn cluster(&self, id: u64) -> Option<&Cluster> {
@@ -52,8 +54,8 @@ impl State {
     fn train(&mut self, masked: &str) -> (u32, Change) {
         let (slot, change) = self.d.train_slot(masked);
         if !matches!(change, Change::Unchanged) {
-            if let Some(t) = self.templates.get_mut(slot as usize) {
-                *t = None;
+            if let Some(r) = self.results.get_mut(slot as usize) {
+                *r = None;
             }
             if let Some(e) = self.d.evicted() {
                 let id = e.id().get();
@@ -65,17 +67,32 @@ impl State {
         (slot, change)
     }
 
-    #[inline]
-    fn template<'py>(&mut self, py: Python<'py>, slot: u32) -> Bound<'py, PyString> {
+    /// Drain3's `add_log_message` result for a line just trained.
+    fn result<'py>(&mut self, py: Python<'py>, slot: u32, change: Change) -> PyResult<Bound<'py, PyDict>> {
         let at = slot as usize;
-        if self.templates.len() <= at {
-            self.templates.resize_with(at + 1, || None);
+        let (c, count) = (self.d.cluster_at(slot), self.d.len());
+        if self.results.len() <= at {
+            self.results.resize_with(at + 1, || None);
         }
-        let d = &self.d;
-        self.templates[at]
-            .get_or_insert_with(|| PyString::new(py, d.cluster_at(slot).template()).unbind())
-            .bind(py)
-            .clone()
+        let unchanged = matches!(change, Change::Unchanged);
+        if let Some((last, last_count)) = self.results[at].as_ref().filter(|_| unchanged) {
+            let d = last.bind(py).copy()?;
+            d.set_item(intern!(py, "cluster_size"), c.size())?;
+            if *last_count != count {
+                d.set_item(intern!(py, "cluster_count"), count)?;
+            }
+            return Ok(d);
+        }
+        let d = PyDict::new(py);
+        d.set_item(intern!(py, "change_type"), change_pystr(py, change))?;
+        d.set_item(intern!(py, "cluster_id"), c.id().get())?;
+        d.set_item(intern!(py, "cluster_size"), c.size())?;
+        d.set_item(intern!(py, "template_mined"), c.template())?;
+        d.set_item(intern!(py, "cluster_count"), count)?;
+        if unchanged {
+            self.results[at] = Some((d.copy()?.unbind(), count));
+        }
+        Ok(d)
     }
 
     /// Train masked lines in order; cluster id per line. Same result as calling `train` in a
@@ -172,24 +189,21 @@ struct Drain {
 }
 
 impl Drain {
-    /// Masked text for one raw line: Rust when it is exact, else the Python fallback.
-    fn mask_one<'a>(&self, line: &'a Bound<'_, PyString>) -> PyResult<Cow<'a, str>> {
-        let m = self.masking.get();
+    /// `f` on the masked text of one raw line: Rust when it is exact, else the Python fallback.
+    #[inline]
+    fn with_masked<T>(&self, line: &Bound<'_, PyString>, f: impl Fn(&str) -> T) -> PyResult<T> {
         if let Ok(s) = line.to_str() {
-            match m {
-                None => return Ok(Cow::Borrowed(s)),
-                Some(m) if !m.py_only => match &m.rust {
-                    None => return Ok(Cow::Borrowed(s)),
-                    Some(r) => {
-                        if let Some(x) = r.get().apply(s) {
-                            return Ok(x);
-                        }
+            match self.masking.get() {
+                Some(m) if m.py_only => {}
+                Some(Masking { rust: Some(r), .. }) => {
+                    if let Some(x) = r.get().apply(s, &f) {
+                        return Ok(x);
                     }
-                },
-                _ => {}
+                }
+                _ => return Ok(f(s)),
             }
         }
-        self.mask_one_fallback(line)
+        Ok(f(&self.mask_one_fallback(line)?))
     }
 
     /// Python masking for a line Rust could not do exactly (or every line when `py_only`).
@@ -283,20 +297,11 @@ impl Drain {
     /// mask (no lock held), train, build {change_type, cluster_id, cluster_size,
     /// template_mined, cluster_count}.
     fn add_dict<'py>(&self, py: Python<'py>, line: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyDict>> {
-        let masked = self.mask_one(line)?;
-        let mut st = self.write()?;
-        let (slot, change) = st.train(&masked);
-        let c = st.d.cluster_at(slot);
-        let (id, size, count) = (c.id().get(), c.size(), st.d.len());
-        let template = st.template(py, slot);
-        drop(st);
-        let d = PyDict::new(py);
-        d.set_item(intern!(py, "change_type"), change_pystr(py, change))?;
-        d.set_item(intern!(py, "cluster_id"), id)?;
-        d.set_item(intern!(py, "cluster_size"), size)?;
-        d.set_item(intern!(py, "template_mined"), template)?;
-        d.set_item(intern!(py, "cluster_count"), count)?;
-        Ok(d)
+        self.with_masked(line, |masked| {
+            let mut st = self.write()?;
+            let (slot, change) = st.train(masked);
+            st.result(py, slot, change)
+        })?
     }
 
     /// Train raw lines in order; cluster id per line. Same result as a loop of `add_dict`
@@ -326,7 +331,10 @@ impl Drain {
                     .iter()
                     .map(|s| {
                         let masked = match (s, rust, caches.as_mut()) {
-                            (Some(s), Some(r), Some(c)) => r.apply_with(s, c),
+                            (Some(s), Some(r), Some(c)) => r.apply_with(s, c).map(|m| {
+                                // Same bytes: keep the caller's line, no copy.
+                                if std::ptr::eq(m.as_ptr(), s.as_ptr()) { Cow::Borrowed(*s) } else { Cow::Owned(m.to_string()) }
+                            }),
                             (Some(s), _, _) => Some(Cow::Borrowed(*s)),
                             (None, _, _) => None,
                         };

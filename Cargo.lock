@@ -114,6 +114,7 @@ dependencies = [
  "pyo3",
  "regex",
  "regex-automata",
+ "regex-syntax",
  "rustc-hash",
 ]
 

@@ -72,16 +72,19 @@ impl Interner {
 /// Lazily resolved interner ids of a line's tokens.
 pub(crate) struct LineIds<'t> {
     pub(crate) toks: &'t [&'t str],
-    ids: smallvec::SmallVec<[u32; crate::tokenize::INLINE_TOKENS]>,
+    /// Bit per token below `CACHED`: its id is in `ids`.
+    known: u64,
+    ids: [u32; CACHED],
 }
 
-const PENDING: u32 = u32::MAX - 1;
+const CACHED: usize = crate::tokenize::INLINE_TOKENS;
 
 impl<'t> LineIds<'t> {
     pub(crate) fn new(toks: &'t [&'t str]) -> Self {
         Self {
             toks,
-            ids: smallvec::smallvec![PENDING; toks.len()],
+            known: 0,
+            ids: [0; CACHED],
         }
     }
 
@@ -94,12 +97,13 @@ impl<'t> LineIds<'t> {
 
     #[inline]
     pub(crate) fn id(&mut self, i: usize, interner: &Interner) -> u32 {
-        let id = self.ids[i];
-        if id != PENDING {
-            return id;
+        if i >= CACHED {
+            return interner.get(self.toks[i]);
         }
-        let id = interner.get(self.toks[i]);
-        self.ids[i] = id;
-        id
+        if self.known >> i & 1 == 0 {
+            self.known |= 1 << i;
+            self.ids[i] = interner.get(self.toks[i]);
+        }
+        self.ids[i]
     }
 }
