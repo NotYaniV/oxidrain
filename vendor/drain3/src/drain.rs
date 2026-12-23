@@ -115,6 +115,9 @@ pub struct Cluster {
     pub(crate) leaf: u32,
     /// oxidrain: `Entry::seq` of its leaf entry.
     pub(crate) seq: u64,
+    /// oxidrain: `Drain::epoch` when it was created, and when its template last changed.
+    born: u64,
+    changed: u64,
 }
 
 impl Cluster {
@@ -151,6 +154,8 @@ impl Cluster {
             fixed: fixed.into_boxed_slice(),
             leaf: NONE,
             seq: 0,
+            born: 0,
+            changed: 0,
         }
     }
 
@@ -216,8 +221,13 @@ impl fmt::Display for Cluster {
 pub struct Guess {
     slot: u32,
     leaf: u32,
-    exact: bool,
+    /// The node on the path where the line took the wildcard child for want of its own, or NONE,
+    /// or MANY.
+    missed: u32,
+    epoch: u64,
 }
+
+const MANY: u32 = NONE - 1;
 
 impl Guess {
     /// Slot of the cluster the line would join.
@@ -280,8 +290,13 @@ pub(crate) struct Node {
     pub(crate) stale: Vec<(u64, u64)>,
     /// oxidrain: only for long leaves.
     pub(crate) index: Option<Box<Index>>,
-    /// oxidrain: `Drain::epoch` when `clusters` last changed.
+    /// oxidrain: `Drain::epoch` when `clusters` last changed, and in which epoch before that.
     pub(crate) dirty: u64,
+    pub(crate) dirty_before: u64,
+    /// oxidrain: most constant tokens of a cluster added in epoch `dirty`.
+    pub(crate) peak: u32,
+    /// oxidrain: `Drain::epoch` when it last got a child.
+    pub(crate) grown: u64,
 }
 
 impl Node {
@@ -294,7 +309,19 @@ impl Node {
             stale: Vec::new(),
             index: None,
             dirty: 0,
+            dirty_before: 0,
+            peak: 0,
+            grown: 0,
         }
+    }
+    /// oxidrain: note a change of `clusters`: one with `nfixed` constant tokens added, or one removed (0).
+    fn touch(&mut self, epoch: u64, nfixed: usize) {
+        if self.dirty != epoch {
+            self.dirty_before = self.dirty;
+            self.dirty = epoch;
+            self.peak = 0;
+        }
+        self.peak = self.peak.max(nfixed as u32);
     }
     fn child_count(&self) -> usize {
         self.children.len() + usize::from(self.wildcard != NONE)
@@ -444,10 +471,8 @@ pub struct Drain {
     pub(crate) evicted: Option<Cluster>,
     /// oxidrain: ids are not 1..=n (unbounded state loaded with gaps), so use `by_id`.
     pub(crate) sparse: bool,
-    /// oxidrain: counts `begin_guesses` calls; stamped on what training changes.
+    /// oxidrain: 1 + number of `begin_guesses` calls; stamped on what training changes.
     pub(crate) epoch: u64,
-    /// oxidrain: `epoch` of the current round of guesses.
-    round: u64,
     /// oxidrain: `epoch` when a tree node was last created.
     grown: u64,
 }
@@ -502,8 +527,7 @@ impl Drain {
             live: 0,
             evicted: None,
             sparse: false,
-            epoch: 0,
-            round: 0,
+            epoch: 1,
             grown: 0,
         })
     }
@@ -579,10 +603,9 @@ impl Drain {
         self.slot_cluster(slot)
     }
 
-    /// oxidrain: start a round of [`guess`](Self::guess) calls.
+    /// oxidrain: call before each round of [`guess`](Self::guess) calls.
     pub fn begin_guesses(&mut self) {
         self.epoch += 1;
-        self.round = self.epoch;
     }
 
     /// oxidrain: read-only half of training, for many threads at once. `Some` when the line would
@@ -599,7 +622,7 @@ impl Drain {
         let mut toks = Tokens::new();
         self.seps.split(text, &mut toks);
         let mut line = LineIds::new(&toks);
-        let (leaf, exact) = self.leaf(&mut line)?;
+        let (leaf, missed) = self.leaf(&mut line)?;
         let node = &self.nodes[leaf as usize];
         if hints.len() < self.nodes.len() {
             hints.resize(self.nodes.len(), NONE);
@@ -611,28 +634,50 @@ impl Drain {
         let (slot, sim) = self.best_train(leaf, hint, &mut line)?;
         hints[leaf as usize] = slot;
         let c = self.slot_cluster(slot);
-        (sim == c.fixed.len()).then_some(Guess { slot, leaf, exact })
+        (sim == c.fixed.len()).then_some(Guess { slot, leaf, missed, epoch: self.epoch })
     }
 
-    /// oxidrain: train a line on its guess: same effect as [`train`](Self::train) if nothing the
-    /// guess read has changed since [`begin_guesses`](Self::begin_guesses). `false` = it has
-    /// (and nothing was done): call `train` instead.
-    ///
-    /// A guess reads its leaf, and the children of the nodes on its path. An exact path (every
-    /// token had its own child) cannot change, because children are never removed or replaced.
+    /// oxidrain: train a line on its guess, if training it now would certainly do what was guessed.
+    /// `false` (and nothing done) if not: call `train` instead. Lines trained since the guess may
+    /// have changed the tree and the leaf, but:
+    /// - Nodes are never removed, so the path only changes if the node where the line took the
+    ///   wildcard child has a new child since.
+    /// - Templates only lose constant tokens, so the line still matches all of its cluster's, and
+    ///   only a cluster with at least as many constant tokens could win instead.
     #[inline]
     pub fn commit(&mut self, g: Guess) -> bool {
-        let node = &mut self.nodes[g.leaf as usize];
-        if node.dirty >= self.round || !(g.exact || self.grown < self.round) {
+        let grown = match g.missed {
+            NONE => 0,
+            MANY => self.grown,
+            node => self.nodes[node as usize].grown,
+        };
+        let node = &self.nodes[g.leaf as usize];
+        if grown >= g.epoch || (node.dirty >= g.epoch && !self.still_best(node, g)) {
             return false;
         }
-        node.hint = g.slot;
+        self.nodes[g.leaf as usize].hint = g.slot;
         self.evicted = None;
         self.slots[g.slot as usize].as_mut().expect("clean leaf").size += 1;
         if let Some(lru) = self.lru.as_mut() {
             lru.touch(g.slot);
         }
         true
+    }
+
+    /// Whether `g`'s cluster certainly still wins in its leaf, which changed since the guess.
+    fn still_best(&self, node: &Node, g: Guess) -> bool {
+        // The slot may have been emptied, or have a new cluster.
+        let Some(c) = self.slots[g.slot as usize].as_ref().filter(|c| c.born < g.epoch) else {
+            return false;
+        };
+        let nfixed = c.fixed.len() as u32;
+        if c.changed < g.epoch && node.dirty_before < g.epoch && node.peak < nfixed {
+            return true; // it beat every other cluster, and those that changed cannot reach it
+        }
+        // It has the most constant tokens of the leaf, which is sorted by their number.
+        node.clusters[0].slot == g.slot
+            && node.clusters.get(1).map_or(true, |e| e.nfixed < nfixed)
+            && c.fixed.len() >= needed(c.len(), self.cfg.sim_threshold)
     }
 
     /// [`train`](Self::train), also returning the line's parameters against
@@ -786,6 +831,8 @@ impl Drain {
         }
         rebuilt.leaf = c.leaf;
         rebuilt.seq = c.seq;
+        rebuilt.born = c.born;
+        rebuilt.changed = self.epoch;
         self.slots[slot as usize] = Some(rebuilt);
         self.leaf_add(slot);
     }
@@ -794,7 +841,7 @@ impl Drain {
     fn leaf_add(&mut self, slot: u32) {
         let c = self.slots[slot as usize].as_ref().expect("live slot");
         let node = &mut self.nodes[c.leaf as usize];
-        node.dirty = self.epoch;
+        node.touch(self.epoch, c.fixed.len());
         leaf_insert(&mut node.clusters, Entry::of(slot, c));
         match &mut node.index {
             Some(index) => index_add(index, slot, c),
@@ -817,7 +864,7 @@ impl Drain {
     /// oxidrain: undo `leaf_add` for `c`, which was in `slot`.
     fn leaf_remove(&mut self, slot: u32, c: &Cluster) {
         let node = &mut self.nodes[c.leaf as usize];
-        node.dirty = self.epoch;
+        node.touch(self.epoch, 0);
         let nfixed = c.fixed.len() as u32;
         let at = node.clusters.partition_point(|x| x.nfixed > nfixed || (x.nfixed == nfixed && x.seq < c.seq));
         debug_assert_eq!(node.clusters[at].slot, slot);
@@ -859,6 +906,8 @@ impl Drain {
                 (self.slots.len() - 1) as u32
             }
         };
+        cluster.born = self.epoch;
+        cluster.changed = self.epoch;
         cluster.seq = self.seq;
         self.seq += 1;
         cluster.leaf = self.find_or_make_leaf(toks);
@@ -961,6 +1010,7 @@ impl Drain {
         }
         let n = self.new_node();
         self.nodes[cur as usize].wildcard = n;
+        self.nodes[cur as usize].grown = self.epoch; // oxidrain
         n
     }
 
@@ -972,6 +1022,7 @@ impl Drain {
         // oxidrain: never released, because tree nodes are never removed.
         let id = self.interner.acquire(tok);
         self.nodes[cur as usize].children.insert(id, n);
+        self.nodes[cur as usize].grown = self.epoch;
         n
     }
 
@@ -1029,20 +1080,19 @@ impl Drain {
         self.best_exact(&self.nodes[leaf as usize].clusters, line)
     }
 
-    /// The tree walk of Drain3's `tree_search`: the line's leaf node, and whether every token on
-    /// the way had its own child (oxidrain: see [`commit`](Self::commit)).
+    /// The tree walk of Drain3's `tree_search`: the line's leaf node, and (oxidrain) `Guess::missed`.
     #[inline]
-    fn leaf(&self, line: &mut LineIds) -> Option<(u32, bool)> {
+    fn leaf(&self, line: &mut LineIds) -> Option<(u32, u32)> {
         let tc = line.toks.len();
         let mut cur = self.roots.get(tc)?;
-        let mut exact = true;
+        let mut missed = NONE;
         // The parameter token is never interned, so it takes the wildcard child, as it should.
         for i in 0..(self.max_node_depth - 1).min(tc.saturating_sub(1)) {
             let node = &self.nodes[cur as usize];
             cur = match node.children.get(&line.id(i, &self.interner)) {
                 Some(&n) => n,
                 None => {
-                    exact = false;
+                    missed = if missed == NONE { cur } else { MANY };
                     node.wildcard
                 }
             };
@@ -1050,7 +1100,7 @@ impl Drain {
                 return None;
             }
         }
-        Some((cur, exact))
+        Some((cur, missed))
     }
 
     /// Drain3's `get_clusters_ids_for_seq_len` + `fast_match` at threshold 1.
