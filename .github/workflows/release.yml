@@ -19,6 +19,7 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, native: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, native: true }
           - { os: macos-15-intel, target: x86_64-apple-darwin, native: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, native: true }
           # Cross-compiled and not tested here: GitHub often has no free ARM Mac runner
           - { os: macos-15-intel, target: aarch64-apple-darwin, native: false }
     name: wheels (${{ matrix.target }})

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "oxidrain"
-description = "Unofficial, independent, Drain3-compatible log template miner: same templates, safe state loading, no dependency pins, faster."
+description = "Unofficial, independent, Drain3-compatible log template miner: Rust core, batch API, and snapshots that load without jsonpickle."
 readme = "README.md"
 license = "Apache-2.0 AND MIT"
 license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt"]
