@@ -56,7 +56,7 @@ def test_fast_equals_python_and_batch(ini, max_clusters):
 
 @pytest.mark.parametrize("max_clusters", [None, 16, 300, 10_000])
 def test_batch_chunks_equal_per_line_state(max_clusters):
-    """Sharded batch training (speculative when bounded) leaves the exact per-line state: tree,
+    """Batch training (guess on many threads, commit in order) leaves the exact per-line state: tree,
     clusters, counter and LRU order, across chunk sizes that do and do not overflow the bound."""
     data = lines()
     one, many = TemplateMiner(config=cfg(True, max_clusters)), TemplateMiner(config=cfg(True, max_clusters))
