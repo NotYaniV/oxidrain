@@ -63,6 +63,7 @@ fn bad(why: impl Into<String>) -> Error {
 impl Drain {
     /// Capture the full state.
     pub fn snapshot(&self) -> Snapshot {
+        let names = self.interner.names();
         let nodes = self
             .nodes
             .iter()
@@ -70,7 +71,7 @@ impl Drain {
                 let mut children: Vec<(String, u32)> = n
                     .children
                     .iter()
-                    .map(|(k, &v)| (k.to_string(), v))
+                    .map(|(&k, &v)| (names[k as usize].to_string(), v))
                     .collect();
                 children.sort_unstable_by_key(|&(_, v)| v);
                 SnapshotNode {
@@ -110,7 +111,7 @@ impl Drain {
             }
             None => self.clusters().map(to_snap).collect(),
         };
-        let mut roots: Vec<(usize, u32)> = self.roots.iter().map(|(&tc, &r)| (tc, r)).collect();
+        let mut roots: Vec<(usize, u32)> = self.roots.iter().collect();
         roots.sort_unstable();
         Snapshot {
             version: SNAPSHOT_VERSION,
@@ -169,10 +170,10 @@ impl Drain {
                     Some(w) => check(w)?,
                     None => NONE,
                 },
-                ..Node::default()
+                ..Node::new()
             };
             for (k, v) in &n.children {
-                node.children.insert(k.as_str().into(), check(*v)?);
+                node.children.insert(d.interner.acquire(k), check(*v)?);
             }
             for id in &n.clusters {
                 // oxidrain: an id that is not a live cluster is a stale (evicted) id.
@@ -189,11 +190,11 @@ impl Drain {
                     return Err(bad(format!("cluster {id} stored in two nodes")));
                 }
                 c.leaf = d.nodes.len() as u32;
-                let mut e = crate::drain::Entry::of(slot, c);
-                e.seq = d.seq;
+                c.seq = d.seq;
                 d.seq += 1;
-                crate::drain::leaf_insert(&mut node.clusters, e);
+                crate::drain::leaf_insert(&mut node.clusters, crate::drain::Entry::of(slot, c));
             }
+            Drain::index_leaf(&mut node, &d.slots);
             d.nodes.push(node);
         }
         // oxidrain: clusters with `leaf == NONE` (orphans) are kept, unreachable.
@@ -202,7 +203,7 @@ impl Drain {
                 return Err(bad(format!("duplicate root for token count {tc}")));
             }
         }
-        for (&tc, &r) in &d.roots {
+        for (tc, r) in d.roots.iter() {
             let mut stack = vec![r];
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
