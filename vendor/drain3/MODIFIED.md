@@ -13,4 +13,5 @@ Generic parts of these changes should be offered upstream.
 - Stale ids: evicted ids stay listed in their leaf (`Node::stale`) until a new cluster is added to that leaf, as Drain3 does; `snapshot()` emits them and `from_snapshot` accepts them.
 - Unbounded state with id gaps (e.g. written by a bounded miner) loads in `sparse` mode, using the `by_id` map instead of `slot = id - 1`.
 - `Splitter` + `Drain::splitter()` + `Drain::train_split(text, ranges)`: tokenize on other threads, train on one (batch pipeline).
+- `roots` is a map from token count to node, in `Drain` and in `Snapshot` (`SNAPSHOT_VERSION` 2). It was a vector indexed by token count, so one long line or one crafted root allocated a slot for every smaller count.
 - `Drain::evict(id, created)`: evict a given cluster (one LRU across several per-token-count miners); `created` purges the victim from the new cluster's leaf as Drain3's insert-time filtering does.

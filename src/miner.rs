@@ -96,8 +96,9 @@ struct Shard {
 pub struct Miner {
     cfg: Config,
     sp: Splitter,
-    shards: Vec<Option<Shard>>, // index = token count
-    roots: Vec<usize>,          // token counts in Drain3 root insertion order
+    // by token count; a map, because an indexed table would cost ~1 KB per token of the longest line.
+    shards: FxHashMap<usize, Shard>,
+    roots: Vec<usize>, // token counts in Drain3 root insertion order
     g2l: FxHashMap<u64, (u32, u64)>,
     counter: u64,
     lru: Option<Lru>, // Some iff max_clusters
@@ -115,7 +116,7 @@ impl Miner {
             sp: probe.splitter(),
             lru: cfg.max_clusters.map(|_| Lru::default()),
             cfg,
-            shards: Vec::new(),
+            shards: FxHashMap::default(),
             roots: Vec::new(),
             g2l: FxHashMap::default(),
             counter: 0,
@@ -141,17 +142,14 @@ impl Miner {
     }
 
     fn ensure(&mut self, tc: usize) {
-        if self.shards.len() <= tc {
-            self.shards.resize_with(tc + 1, || None);
-        }
-        if self.shards[tc].is_none() {
+        if !self.shards.contains_key(&tc) {
             let d = drain3::Drain::new(self.shard_cfg()).expect("validated config");
-            self.shards[tc] = Some(Shard { d, l2g: Vec::new(), has_root: false });
+            self.shards.insert(tc, Shard { d, l2g: Vec::new(), has_root: false });
         }
     }
 
     fn shard(&self, tc: usize) -> Option<&Shard> {
-        self.shards.get(tc)?.as_ref()
+        self.shards.get(&tc)
     }
 
     pub fn len(&self) -> usize {
@@ -181,7 +179,7 @@ impl Miner {
     }
 
     pub fn total_size(&self) -> u64 {
-        self.shards.iter().flatten().flat_map(|s| s.d.clusters()).map(Cluster::size).sum()
+        self.shards.values().flat_map(|s| s.d.clusters()).map(Cluster::size).sum()
     }
 
     /// Cluster evicted by the last `train*` call: (global id, cluster).
@@ -215,7 +213,7 @@ impl Miner {
         self.evicted = None;
         let tc = ranges.len();
         self.ensure(tc);
-        let t = self.shards[tc].as_mut().expect("ensured").d.train_split(text, ranges);
+        let t = self.shards.get_mut(&tc).expect("ensured").d.train_split(text, ranges);
         let gid = self.record(tc, t.cluster_id.get(), t.change);
         if matches!(t.change, Change::Created) {
             let over = match (self.cfg.max_clusters, self.lru.as_mut()) {
@@ -225,7 +223,7 @@ impl Miner {
             if let Some(victim) = over {
                 let (vtc, vlid) = self.g2l.remove(&victim).expect("lru ids are live");
                 let created = (vtc as usize == tc).then_some(t.cluster_id);
-                let shard = self.shards[vtc as usize].as_mut().expect("live shard");
+                let shard = self.shards.get_mut(&(vtc as usize)).expect("live shard");
                 let c = shard.d.evict(cid(vlid), created).expect("victim is live");
                 self.evicted = Some((victim, c));
             }
@@ -235,7 +233,7 @@ impl Miner {
 
     /// Global bookkeeping for one trained line, in input order.
     fn record(&mut self, tc: usize, lid: u64, change: Change) -> u64 {
-        let shard = self.shards[tc].as_mut().expect("trained shard");
+        let shard = self.shards.get_mut(&tc).expect("trained shard");
         if !matches!(change, Change::Created) {
             let gid = shard.l2g[(lid - 1) as usize];
             if let Some(lru) = self.lru.as_mut() {
@@ -292,17 +290,16 @@ impl Miner {
         for &tc in groups.keys() {
             self.ensure(tc);
         }
-        // clones every touched shard per batch when bounded; O(state) per call.
-        let backup: Option<Vec<(usize, Shard)>> = self
-            .lru
-            .is_some()
-            .then(|| groups.keys().map(|&tc| (tc, self.shards[tc].clone().expect("ensured"))).collect());
+        // A line creates at most one cluster, so a batch that fits in the free capacity cannot
+        // overflow. Otherwise clone every touched shard for the undo below; O(state) per call.
+        let backup: Option<Vec<(usize, Shard)>> = bound
+            .is_some_and(|max| items.len() > max - self.g2l.len())
+            .then(|| groups.keys().map(|&tc| (tc, self.shards[&tc].clone())).collect());
         // Parallel: each shard trains its lines in input order. Largest groups first.
         let mut jobs: Vec<(usize, &mut drain3::Drain, &[u32])> = self
             .shards
             .iter_mut()
-            .enumerate()
-            .filter_map(|(tc, s)| groups.get(&tc).map(|g| (tc, &mut s.as_mut().expect("ensured").d, g.as_slice())))
+            .filter_map(|(&tc, s)| groups.get(&tc).map(|g| (tc, &mut s.d, g.as_slice())))
             .collect();
         jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.2.len()));
         let jobs: Vec<Mutex<(usize, &mut drain3::Drain, &[u32], Vec<(u64, Change)>)>> =
@@ -337,7 +334,7 @@ impl Miner {
             if self.g2l.len() + created > max {
                 // Evictions would interleave with training: undo and go sequential (exact).
                 for (tc, s) in backup {
-                    self.shards[tc] = Some(s);
+                    self.shards.insert(tc, s);
                 }
                 return self.train_seq(items);
             }
@@ -366,16 +363,12 @@ impl Miner {
     pub fn export(&self) -> (Vec<(usize, u32)>, TreeNodes, Vec<(u64, u64, String)>, Option<Vec<u64>>) {
         let param = &self.cfg.param_str;
         let (mut roots, mut nodes, mut clusters) = (Vec::new(), TreeNodes::new(), Vec::new());
-        let mut done = vec![false; self.shards.len()];
         for &tc in &self.roots {
-            done[tc] = true;
             let s = self.shard(tc).expect("root shard");
             let snap = s.d.snapshot();
             let base = nodes.len() as u32;
             let g = |l: &u64| s.l2g[(*l - 1) as usize];
-            if let Some(r) = snap.roots.get(tc).copied().flatten() {
-                roots.push((tc, r + base));
-            }
+            roots.extend(snap.roots.iter().map(|&(tc, r)| (tc, r + base)));
             for n in snap.nodes {
                 let mut kids: Vec<(String, u32)> = n.children.into_iter().map(|(t, i)| (t, i + base)).collect();
                 if let Some(w) = n.wildcard {
@@ -386,11 +379,9 @@ impl Miner {
             }
             clusters.extend(snap.clusters.into_iter().map(|c| (g(&c.id), c.size, c.template)));
         }
-        for (tc, s) in self.shards.iter().enumerate() {
-            if let (false, Some(s)) = (done.get(tc).copied().unwrap_or(false), s) {
-                // orphan-only shard (no tree): clusters only
-                clusters.extend(s.d.snapshot().clusters.into_iter().map(|c| (s.l2g[(c.id - 1) as usize], c.size, c.template)));
-            }
+        for s in self.shards.values().filter(|s| !s.has_root) {
+            // orphan-only shard (no tree): clusters only
+            clusters.extend(s.d.snapshot().clusters.into_iter().map(|c| (s.l2g[(c.id - 1) as usize], c.size, c.template)));
         }
         clusters.sort_unstable_by_key(|c| c.0);
         (roots, nodes, clusters, self.lru.as_ref().map(Lru::lru_first))
@@ -402,7 +393,16 @@ impl Miner {
         let mut m = Self::new(cfg)?;
         m.counter = counter;
         let param = m.cfg.param_str.clone();
+        // New ids are counter + 1..., so an id above the counter would be handed out twice.
+        let listed = nodes.iter().flat_map(|n| n.1.iter().copied());
+        if let Some(id) = clusters.iter().map(|c| c.0).chain(listed).find(|id| !(1..=counter).contains(id)) {
+            return Err(format!("cluster id {id} is not in 1..={counter} (clusters_counter)"));
+        }
+        let n = clusters.len();
         let mut by_id: FxHashMap<u64, (u64, String)> = clusters.into_iter().map(|(id, s, t)| (id, (s, t))).collect();
+        if by_id.len() != n {
+            return Err("duplicate cluster id".into());
+        }
         // Orphans (clusters in no leaf, e.g. under a jsonpickle-reserved token) by token count.
         let in_tree: rustc_hash::FxHashSet<u64> = nodes.iter().flat_map(|n| n.1.iter().copied()).collect();
         let mut orphans: FxHashMap<usize, Vec<u64>> = FxHashMap::default();
@@ -411,12 +411,11 @@ impl Miner {
                 orphans.entry(token_count(t)).or_default().push(id);
             }
         }
-        let mut seen_tc = Vec::new();
+        let mut seen_tc = rustc_hash::FxHashSet::default();
         for (tc, root) in roots {
-            if seen_tc.contains(&tc) {
+            if !seen_tc.insert(tc) {
                 return Err(format!("duplicate root for token count {tc}"));
             }
-            seen_tc.push(tc);
             // Collect the subtree (preorder) and renumber its nodes 0..
             let mut order = Vec::new();
             let mut stack = vec![root];
@@ -434,8 +433,6 @@ impl Miner {
             ids.sort_unstable();
             ids.dedup();
             m.push_shard(tc, true, &ids, &mut by_id, |l2l| {
-                let mut root_vec = vec![None; tc + 1];
-                root_vec[tc] = Some(0);
                 let snodes = order
                     .iter()
                     .map(|&n| {
@@ -452,7 +449,7 @@ impl Miner {
                         SnapshotNode { children: kids, wildcard, clusters: cl.iter().map(|g| l2l[g]).collect() }
                     })
                     .collect();
-                (root_vec, snodes)
+                (vec![(tc, 0)], snodes)
             })?;
             m.roots.push(tc);
         }
@@ -474,7 +471,7 @@ impl Miner {
         has_root: bool,
         ids: &[u64],
         by_id: &mut FxHashMap<u64, (u64, String)>,
-        tree: impl FnOnce(&FxHashMap<u64, u64>) -> (Vec<Option<u32>>, Vec<SnapshotNode>),
+        tree: impl FnOnce(&FxHashMap<u64, u64>) -> (Vec<(usize, u32)>, Vec<SnapshotNode>),
     ) -> Result<(), String> {
         // Local ids 1..=k in global id order (live and stale alike).
         let l2l: FxHashMap<u64, u64> = ids.iter().enumerate().map(|(i, &g)| (g, i as u64 + 1)).collect();
@@ -488,8 +485,7 @@ impl Miner {
         }
         let snap = Snapshot { version: SNAPSHOT_VERSION, config: self.shard_cfg(), counter: ids.len() as u64, roots, nodes, clusters };
         let d = drain3::Drain::from_snapshot(snap).map_err(|e| e.to_string())?;
-        self.ensure(tc);
-        self.shards[tc] = Some(Shard { d, l2g: ids.to_vec(), has_root });
+        self.shards.insert(tc, Shard { d, l2g: ids.to_vec(), has_root });
         Ok(())
     }
 }
