@@ -195,11 +195,20 @@ fn guess_and_commit_equal_train() {
     for (k, cfg) in noisy_configs().into_iter().enumerate() {
         let lines = noisy_lines(6000, 60, 99 + k as u64);
         let (mut a, mut b) = (Drain::new(cfg.clone()).unwrap(), Drain::new(cfg).unwrap());
-        for block in lines.chunks(97) {
-            b.begin_guesses();
-            let mut hints = Vec::new();
-            let guesses: Vec<_> = block.iter().map(|l| b.guess(l, &mut hints)).collect();
-            for (l, g) in block.iter().zip(guesses) {
+        for block in lines.chunks(200) {
+            let mut guesses = Vec::new();
+            for (i, l) in block.iter().enumerate() {
+                // A new round for some of the lines left: guesses of different ages are in use.
+                if i % 60 == 0 {
+                    b.begin_guesses();
+                    let mut hints = Vec::new();
+                    let to = if i == 60 { 130 } else { block.len() };
+                    guesses.resize(block.len(), None);
+                    for j in i..to {
+                        guesses[j] = b.guess(&block[j], &mut hints);
+                    }
+                }
+                let g = guesses[i];
                 let t = a.train(l);
                 let got = match g.filter(|&g| b.commit(g)) {
                     Some(g) => {

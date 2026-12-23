@@ -97,24 +97,33 @@ impl State {
 
     /// Train masked lines in order; cluster id per line. Same result as calling `train` in a
     /// loop, but most lines only pay for `commit`: `guesses` holds, per block of `texts`, what
-    /// other threads worked out against the state at the last `begin_guesses`.
+    /// other threads worked out against an earlier state.
     fn train_guessed(&mut self, texts: &[&[Cow<'_, str>]], mut guesses: Vec<Vec<Option<Guess>>>, threads: usize) -> Vec<u64> {
         let total: usize = texts.iter().map(|t| t.len()).sum();
         let mut out = Vec::with_capacity(total);
-        // Lines trained the slow way since the last round of guesses, and how many to accept
-        // before a new round pays off (it doubles, so a log that never settles wastes little).
-        let (mut slow, mut limit) = (0, 1024);
-        let mut from = 0; // block of guesses[0]
+        // Guess again once enough lines went the slow way, for twice as many lines as the last
+        // guesses were of use. If those saved too few lines, be slower to do it: some logs never settle.
+        let (mut slow, mut fast, mut limit) = (0, 0, BLOCK);
         for (b, block) in texts.iter().enumerate() {
-            if slow >= limit && total - out.len() >= 4 * BLOCK {
-                self.d.begin_guesses();
-                guesses = guess_all(&self.d, &texts[b..], threads);
-                (from, slow, limit) = (b, 0, limit * 2);
-            }
-            let known = guesses.get(b - from).map_or(&[][..], |g| g);
             for (j, text) in block.iter().enumerate() {
-                let slot = match known.get(j).copied().flatten() {
-                    Some(g) if self.d.commit(g) => g.slot(),
+                if slow >= limit && total - out.len() >= 2 * BLOCK {
+                    let window = (2 * (slow + fast) / BLOCK).max(8);
+                    if fast < slow {
+                        limit *= 2;
+                    }
+                    (slow, fast) = (0, 0);
+                    self.d.begin_guesses();
+                    let next = &texts[b..texts.len().min(b + window)];
+                    guesses.resize(texts.len(), Vec::new());
+                    for (old, new) in guesses[b..].iter_mut().zip(guess_all(&self.d, next, threads)) {
+                        *old = new;
+                    }
+                }
+                let slot = match guesses.get(b).and_then(|g| g.get(j)).copied().flatten() {
+                    Some(g) if self.d.commit(g) => {
+                        fast += 1;
+                        g.slot()
+                    }
                     _ => {
                         slow += 1;
                         self.train(text).0
