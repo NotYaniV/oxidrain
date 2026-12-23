@@ -22,7 +22,9 @@ from typing import NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
-MAX_SNAPSHOT_BYTES = int(os.environ.get("OXIDRAIN_MAX_SNAPSHOT_BYTES", 4 << 30))
+# Cap on the stored snapshot and on its JSON text. Everything the reader builds is linear in the
+# text, so this one number bounds the memory a load can take.
+MAX_SNAPSHOT_BYTES = int(os.environ.get("OXIDRAIN_MAX_SNAPSHOT_BYTES", 256 << 20))
 
 # Union of jsonpickle.tags.RESERVED in 1.5.1 and 4.1.4. jsonpickle silently drops dict keys
 # equal to these; the writer drops them too, so every jsonpickle version reads the same tree.
@@ -56,10 +58,12 @@ class Snapshot(NamedTuple):
 
 def decode_envelope(state) -> bytes:
     """Return the JSON text. Compression is auto-detected."""
+    if not isinstance(state, (str, bytes, bytearray)):
+        raise ValueError(f"snapshot must be bytes or str, got {type(state).__name__}")
+    if len(state) > MAX_SNAPSHOT_BYTES:
+        raise ValueError(f"snapshot is larger than OXIDRAIN_MAX_SNAPSHOT_BYTES ({MAX_SNAPSHOT_BYTES})")
     if isinstance(state, str):
         state = state.encode("utf-8")
-    if not isinstance(state, (bytes, bytearray)):
-        raise ValueError(f"snapshot must be bytes or str, got {type(state).__name__}")
     data = bytes(state).lstrip()
     if data[:1] == b"{":
         return data
@@ -122,6 +126,8 @@ def _int(v):
         v = int(v)
     if isinstance(v, bool) or not isinstance(v, int):
         raise ValueError(f"expected an int, got {v!r}")
+    if not 0 <= v < 1 << 63:  # ids, sizes and token counts; the core counts on in u64
+        raise ValueError(f"integer out of range: {v}")
     return v
 
 
@@ -248,4 +254,7 @@ def write(export, drain, compress: bool) -> bytes:
         "clusters_counter": counter,
     }
     text = json.dumps(top).encode("utf-8")
+    if len(text) > MAX_SNAPSHOT_BYTES:
+        _warn_once("too big", "oxidrain: snapshot is %d bytes; loading it needs OXIDRAIN_MAX_SNAPSHOT_BYTES "
+                   "raised above %d", len(text), MAX_SNAPSHOT_BYTES)
     return base64.b64encode(zlib.compress(text)) if compress else text

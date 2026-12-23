@@ -10,7 +10,8 @@ use crate::config::{Config, Error};
 use crate::drain::{Cluster, ClusterId, Drain, Lru, Node, NONE};
 
 /// Current snapshot format version.
-pub const SNAPSHOT_VERSION: u32 = 1;
+// oxidrain: 2 = sparse `roots`.
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// Everything needed to restore a [`Drain`] exactly, including the prefix
 /// tree (whose shape depends on training history) and the LRU order.
@@ -23,8 +24,8 @@ pub struct Snapshot {
     pub config: Config,
     /// Last assigned cluster id.
     pub counter: u64,
-    /// Root node per token count.
-    pub roots: Vec<Option<u32>>,
+    /// `(token count, root node)`, by ascending token count.
+    pub roots: Vec<(usize, u32)>,
     /// Tree nodes, in creation order.
     pub nodes: Vec<SnapshotNode>,
     /// Clusters, most recently used first.
@@ -109,15 +110,13 @@ impl Drain {
             }
             None => self.clusters().map(to_snap).collect(),
         };
+        let mut roots: Vec<(usize, u32)> = self.roots.iter().map(|(&tc, &r)| (tc, r)).collect();
+        roots.sort_unstable();
         Snapshot {
             version: SNAPSHOT_VERSION,
             config: self.cfg.clone(),
             counter: self.counter,
-            roots: self
-                .roots
-                .iter()
-                .map(|&r| (r != NONE).then_some(r))
-                .collect(),
+            roots,
             nodes,
             clusters,
         }
@@ -198,15 +197,12 @@ impl Drain {
             d.nodes.push(node);
         }
         // oxidrain: clusters with `leaf == NONE` (orphans) are kept, unreachable.
-        d.roots = snap
-            .roots
-            .iter()
-            .map(|r| r.map_or(Ok(NONE), check))
-            .collect::<Result<_, _>>()?;
-        for (tc, &r) in d.roots.iter().enumerate() {
-            if r == NONE {
-                continue;
+        for &(tc, r) in &snap.roots {
+            if d.roots.insert(tc, check(r)?).is_some() {
+                return Err(bad(format!("duplicate root for token count {tc}")));
             }
+        }
+        for (&tc, &r) in &d.roots {
             let mut stack = vec![r];
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {

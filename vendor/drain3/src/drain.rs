@@ -373,8 +373,9 @@ pub struct Drain {
     pub(crate) masker: Option<Masker>,
     pub(crate) seps: Separators,
     pub(crate) max_node_depth: usize,
-    /// Root node for each token count, `NONE` when absent.
-    pub(crate) roots: Vec<u32>,
+    /// Root node for each token count.
+    // oxidrain: a map, so one very long line does not allocate a slot per token count.
+    pub(crate) roots: FxHashMap<usize, u32>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) slots: Vec<Option<Cluster>>,
     pub(crate) free: Vec<u32>,
@@ -431,7 +432,7 @@ impl Drain {
             cfg,
             masker,
             seps,
-            roots: Vec::new(),
+            roots: FxHashMap::default(),
             nodes: Vec::new(),
             slots: Vec::new(),
             free: Vec::new(),
@@ -837,13 +838,14 @@ impl Drain {
         entry.seq = self.seq;
         self.seq += 1;
         let tc = toks.len();
-        if self.roots.len() <= tc {
-            self.roots.resize(tc + 1, NONE);
-        }
-        if self.roots[tc] == NONE {
-            self.roots[tc] = self.new_node();
-        }
-        let mut cur = self.roots[tc];
+        let mut cur = match self.roots.get(&tc) {
+            Some(&r) => r,
+            None => {
+                let r = self.new_node();
+                self.roots.insert(tc, r);
+                r
+            }
+        };
         if tc == 0 {
             self.nodes[cur as usize].clusters = vec![entry];
             self.nodes[cur as usize].stale.clear(); // oxidrain: Drain3 overwrites the list
@@ -898,10 +900,7 @@ impl Drain {
     /// The tree walk of Drain3's `tree_search`: the leaf node for `toks`.
     fn leaf(&self, toks: &[&str]) -> Option<u32> {
         let tc = toks.len();
-        let root = *self.roots.get(tc)?;
-        if root == NONE {
-            return None;
-        }
+        let root = *self.roots.get(&tc)?;
         if tc == 0 {
             return Some(root);
         }
@@ -929,10 +928,7 @@ impl Drain {
     /// Drain3's `get_clusters_ids_for_seq_len` + `fast_match` at threshold 1.
     fn full_search(&self, line: &mut LineIds) -> Option<u32> {
         let tc = line.toks.len();
-        let root = *self.roots.get(tc)?;
-        if root == NONE {
-            return None;
-        }
+        let root = *self.roots.get(&tc)?;
         let mut all = Vec::new();
         self.collect(root, &mut all);
         // Drain3 order: leaves depth first, each in insertion order. Among

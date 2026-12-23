@@ -115,3 +115,74 @@ def test_json_keys_restored_last_like_jsonpickle():
     e._load_snapshot(d._snapshot_bytes(False))
     roots, nodes = e._core.tree()
     assert [tok for tok, _ in nodes[roots[0][1]][0]] == ["plain", "other", "json://x", "json://y"]
+
+
+def test_input_over_cap_rejected(monkeypatch):
+    snap = trained()._snapshot_bytes(False)
+    monkeypatch.setattr(_snapshot, "MAX_SNAPSHOT_BYTES", len(snap))
+    Drain()._load_snapshot(snap)
+    for big in (snap + b" ", (snap + b" ").decode(), base64.b64encode(snap)):
+        with pytest.raises(ValueError, match="OXIDRAIN_MAX_SNAPSHOT_BYTES"):
+            Drain()._load_snapshot(big)
+
+
+def test_writer_warns_when_snapshot_is_too_big_to_load(monkeypatch, caplog):
+    monkeypatch.setattr(_snapshot, "MAX_SNAPSHOT_BYTES", 10)
+    monkeypatch.setattr(_snapshot, "_warned", set())
+    trained()._snapshot_bytes(True)
+    assert "OXIDRAIN_MAX_SNAPSHOT_BYTES" in caplog.text
+
+
+def test_huge_root_token_count_allocates_nothing():
+    # An empty root is legal (all its clusters evicted). Tables sized by token count abort here.
+    snap = json.loads(trained()._snapshot_bytes(False))
+    snap["root_node"]["key_to_child_node"][str(2**59)] = {"key_to_child_node": {}, "cluster_ids": []}
+    d = Drain()
+    d._load_snapshot(json.dumps(snap))
+    assert state_of(d) == state_of(trained())
+    e = Drain()
+    e._load_snapshot(d._snapshot_bytes(True))
+    assert (2**59) in [tc for tc, _ in e._core.tree()[0]]
+
+
+@pytest.mark.parametrize("key", ["-1", str(2**63), str(2**64 - 1), str(2**70)])
+def test_root_token_count_out_of_range(key):
+    snap = json.loads(trained()._snapshot_bytes(False))
+    snap["root_node"]["key_to_child_node"][key] = {"key_to_child_node": {}, "cluster_ids": []}
+    with pytest.raises(ValueError):
+        Drain()._load_snapshot(json.dumps(snap))
+
+
+def _set_counter(n):
+    return lambda s: s.update(clusters_counter=n)
+
+
+def _zero_id(s):
+    s["id_to_cluster"]["json://0"] = s["id_to_cluster"].pop("json://1")
+
+
+def _duplicate_id(s):
+    s["id_to_cluster"]["1"] = s["id_to_cluster"]["json://1"]
+
+
+def _stale_id_over_counter(s):
+    node = s["root_node"]
+    while node["key_to_child_node"]:
+        node = next(iter(node["key_to_child_node"].values()))
+    node["cluster_ids"].append(999)
+
+
+@pytest.mark.parametrize("max_clusters", [None, 10])
+@pytest.mark.parametrize("break_it", [
+    _set_counter(1), _set_counter(0), _set_counter(-1), _set_counter(2**64 - 1),
+    _zero_id, _duplicate_id, _stale_id_over_counter])
+def test_cluster_ids_must_fit_the_counter(break_it, max_clusters):
+    snap = json.loads(trained(max_clusters=max_clusters)._snapshot_bytes(False))
+    if max_clusters:  # flat dict of clusters, so one mutation fits both shapes
+        snap["id_to_cluster"] = snap["id_to_cluster"]["_Cache__data"]
+    break_it(snap)
+    d = trained()
+    before = state_of(d)
+    with pytest.raises(ValueError):
+        d._load_snapshot(json.dumps(snap))
+    assert state_of(d) == before  # a rejected snapshot leaves the miner alone

@@ -25,7 +25,7 @@ oxidrain is an unofficial, independent project. It keeps Drain3's Python API and
 | Per line, `examples/drain3.ini` masks | 34k | 496k | 15x |
 | Per line, in-memory persistence, saving on every change | 1.0k | 6.7k | 6.5x |
 
-Apple M-series (4 performance + 4 efficiency cores), free-threaded Python 3.14, 96,000 lines: 16 [Loghub](https://github.com/logpai/loghub) samples of 2,000 lines, repeated three times. Best of 5 runs; the persistence row is a single run over 32,000 lines.
+Apple M-series (4 performance + 4 efficiency cores), free-threaded Python 3.14, 96,000 lines: 16 [Loghub](https://github.com/logpai/loghub) samples of 2,000 lines, repeated three times. Best of 5 runs; the persistence row is a single run over 32,000 lines. `bench.py` prints the median and the range, so compare these figures with the top of its range.
 
 - **Batch rows use every core.** Drain3 has no batch API, so its number there is its single-threaded per-line loop. The per-line rows compare one thread with one thread.
 - Every number includes the Python call overhead.
@@ -108,6 +108,8 @@ The parity suite runs real drain3 0.9.11 in a separate environment and compares 
 - A `TemplateMiner` can't be pickled or deep-copied yet. Use a snapshot to move state between processes.
 - Training calls on one miner run one at a time. Threads can share a miner, but adding threads doesn't make training faster; use `add_log_messages` for that.
 - Mask patterns that can't be translated to Rust exactly run in Python's `re`: same output, slower. `miner.masking_backend` tells you which one is active.
+- A mask that backtracks badly, such as `(a+)+$`, can hang on a hostile line when it runs in Python's `re`, as it can in Drain3. Python can't interrupt it. If you don't control the log source, keep `miner.masking_backend` at `"rust"` and cap line length before mining. The Rust backend avoids most such hangs, but not all: a line that hits its backtrack limit is retried in Python.
+- Snapshots over 256 MB (stored size or JSON text) are refused on load. Raise `OXIDRAIN_MAX_SNAPSHOT_BYTES` if yours are bigger.
 - With `max_clusters`, a batch that would evict clusters trains on one thread to stay exact.
 - Not tested on Windows yet.
 
