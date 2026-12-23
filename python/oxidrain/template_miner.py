@@ -160,7 +160,7 @@ class TemplateMiner:
         """oxidrain: train lines in order; returns the cluster id per line.
 
         Same result as calling add_log_message in a loop. Without a persistence handler or
-        profiler, masking runs on all cores and training in Rust, in chunks of 65,536 lines.
+        profiler, masking and matching run on all cores, in chunks of 65,536 lines.
         With max_clusters, an early line's id may be evicted before this returns.
         """
         if not self._fast:

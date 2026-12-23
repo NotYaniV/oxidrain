@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/NotYaniV/oxidrain/actions/workflows/ci.yml/badge.svg)](https://github.com/NotYaniV/oxidrain/actions/workflows/ci.yml)
 
-**[Drain3](https://github.com/logpai/Drain3) log template mining with a Rust core. Same templates, about 5x to 25x faster per line in [our benchmarks](#benchmarks).**
+**[Drain3](https://github.com/logpai/Drain3) log template mining with a Rust core. Same templates, about 5x to 40x faster per line in [our benchmarks](#benchmarks).**
 
 It turns raw log lines into templates:
 
@@ -21,7 +21,9 @@ Speedup over drain3 0.9.11. The gain depends on your logs, masks and hardware, s
 
 **Per line** compares one thread with one thread. **Batch** compares `add_log_messages`, which can use every core, with drain3's single-threaded loop, because drain3 has no batch API.
 
-### Windows, five full-size logs
+### Windows, five full-size logs (oxidrain 0.1.1)
+
+Not measured again since. 0.1.2 is faster on macOS; how much of that carries over to Windows is not known yet.
 
 | Config | Per line | Batch |
 |---|---:|---:|
@@ -29,23 +31,25 @@ Speedup over drain3 0.9.11. The gain depends on your logs, masks and hardware, s
 | Drain3's example `drain3.ini` | 10x (7.8x to 12x) | 49x (36x to 59x) |
 | Loghub's tuned settings per dataset | 7.2x (5.1x to 9.5x) | 27x (19x to 40x) |
 
-Each cell is the geometric mean, then the lowest and highest log. Ryzen 7 5800H (8 cores), Python 3.13, oxidrain 0.1.1, median of 3 runs on the first 52,000 to 60,000 lines of the Loghub-2.0 Apache, BGL, Hadoop, HPC and OpenSSH logs. Repeated per-line runs differed by less than 10%. Batch runs are short, and the slowest took up to 1.5 times as long as the fastest.
+Each cell is the geometric mean, then the lowest and highest log. Ryzen 7 5800H (8 cores), Python 3.13, median of 3 runs on the first 52,000 to 60,000 lines of the Loghub-2.0 Apache, BGL, Hadoop, HPC and OpenSSH logs. Repeated per-line runs differed by less than 10%. Batch runs are short, and the slowest took up to 1.5 times as long as the fastest.
 
 A sixth log, HealthApp, is left out as an outlier. Without masks, drain3 drops to about 3,700 lines/s there and oxidrain was 111x faster per line.
 
-### Apple M3, mixed samples
+### Apple M3, mixed samples (oxidrain 0.1.2)
 
 | Case | drain3 (lines/s) | oxidrain (lines/s) | Speedup |
 |---|---:|---:|---:|
-| Per line, no masks | 77k | 1.89M | 25x |
-| Per line, Drain3's example `drain3.ini` | 31k | 359k | 11x |
-| Per line, in-memory persistence, saving on every change | 1.0k | 6.6k | 6.6x |
-| Batch, no masks | 77k | 7.75M | 101x |
-| Batch, Drain3's example `drain3.ini` | 31k | 2.19M | 70x |
+| Per line, no masks | 77k | 3.42M | 44x |
+| Per line, Drain3's example `drain3.ini` | 34k | 1.31M | 39x |
+| Per line, in-memory persistence, saving on every change | 1.0k | 6.6k | 6.5x |
+| Batch, no masks | 77k | 5.79M | 75x |
+| Batch, Drain3's example `drain3.ini` | 34k | 3.57M | 105x |
 
-8 cores (4 performance, 4 efficiency), free-threaded Python 3.14, oxidrain 0.1.1, median of 5 runs. The persistence row is a single run. The input is 16 [Loghub](https://github.com/logpai/loghub) samples of 2,000 lines, repeated three times. That mix suits batch mode, which trains lines with different token counts in parallel. Logs whose lines are mostly the same length gain less.
+8 cores (4 performance, 4 efficiency), free-threaded Python 3.14, release build, median of 5 runs. The persistence row is a single run. The input is 16 [Loghub](https://github.com/logpai/loghub) samples of 2,000 lines, repeated three times. Release builds are optimised with a profile of these same samples. In a separate test, full-size logs that were not in the profile gained as much from that step as logs that were.
 
-Reproduce this table with `sh scripts/fetch_loghub.sh`, `pip install drain3`, then `python bench/bench.py --runs 5`.
+Batch mode is at its slowest on input like this: short, and full of templates the miner has not seen yet. Without masks, 0.1.1 was faster here (7.75M lines/s). On longer runs over full-size logs, 0.1.2 is the faster one.
+
+Reproduce this table with `sh scripts/fetch_loghub.sh`, `pip install drain3`, then `python bench/bench.py --runs 5`. A source build without the profile step (`maturin build --release --pgo`) is about 10% slower.
 
 ## Install
 
@@ -107,7 +111,7 @@ The parity suite runs real drain3 0.9.11 in a separate environment and compares 
 - eviction order under `max_clusters`
 - snapshots written by either library and loaded by the other, under three of the configurations
 
-A separate one-off run compared `add_log_message` results, batch cluster ids and final templates on 11 full-size Loghub-2.0 logs (6.6 million lines) under three configurations. It found no differences with 0.1.1 on Windows or macOS.
+A separate one-off run compared `add_log_message` results, batch cluster ids and final templates on 11 full-size Loghub-2.0 logs (6.6 million lines) under three configurations. It found no differences with 0.1.2 on macOS, or with 0.1.1 on Windows.
 
 ## Differences from Drain3
 
@@ -127,8 +131,8 @@ A separate one-off run compared `add_log_message` results, batch cluster ids and
 - Mask patterns that can't be translated to Rust exactly run in Python's `re`: same output, slower. `miner.masking_backend` tells you which one is active.
 - A mask that backtracks badly, such as `(a+)+$`, can hang on a hostile line when it runs in Python's `re`, as it can in Drain3. Python can't interrupt it. If you don't control the log source, keep `miner.masking_backend` at `"rust"` and cap line length before mining. The Rust backend avoids many such hangs, but not all: a line that hits its backtrack limit is retried in Python.
 - Snapshots over 256 MB (stored size or JSON text) are refused on load. Raise `OXIDRAIN_MAX_SNAPSHOT_BYTES` if yours are bigger.
-- With `max_clusters`, a batch that would evict clusters trains on one thread to stay exact.
-- The parity suite runs on Linux only. CI runs the other tests on Linux, Windows and Intel macOS; the ARM macOS wheels are built there but not tested.
+- Batch mode matches lines on all cores, but lines that create or change a template are trained on one thread to stay exact. A new miner gains less until it has seen most templates.
+- The parity suite runs on Linux only. CI runs the other tests on Linux, Windows and Intel macOS, and release builds also run them on ARM Linux and ARM macOS.
 
 ## Develop
 

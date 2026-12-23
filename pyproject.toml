@@ -29,5 +29,7 @@ kafka = ["kafka-python>=2.0"]
 python-source = "python"
 module-name = "oxidrain._core"
 features = ["pyo3/extension-module"]
+# For `maturin build --release --pgo`, which release wheels use; about 10% faster
+pgo-command = "python bench/pgo.py"
 # Loghub logs are not ours to redistribute
 exclude = [{ path = "tests/parity/data/*", format = "sdist" }]
