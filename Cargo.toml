@@ -19,6 +19,7 @@ fancy-regex = "0.21"
 pyo3 = "0.30.1"
 regex = "1"
 regex-automata = "0.4"
+regex-syntax = "0.8"
 rustc-hash = "2"
 mimalloc = { version = "0.1", default-features = false }
 

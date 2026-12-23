@@ -18,6 +18,7 @@ from oxidrain.masking import MaskingInstruction
 
 _ALLOWED_FLAGS = re.UNICODE | re.VERBOSE | re.DOTALL | re.MULTILINE
 _SURR = (0xD800, 0xDFFF)
+DFA = "dfa"  # third value of `relax`, see _node
 
 
 class Reject(Exception):
@@ -106,7 +107,11 @@ def _emit(sub, flags, relax):
 
 
 def _node(op, av, flags, relax):
-    """relax=True: lookarounds/atomicity stripped, a superset for the regex-crate prefilter."""
+    """relax=True: lookarounds/atomicity stripped, a superset for the regex-crate prefilter.
+    relax=DFA: exact on ASCII text and free of anything a DFA lacks, or _NoRelax."""
+    if relax is DFA and (op in (C.ASSERT, C.ASSERT_NOT) or op is getattr(C, "ATOMIC_GROUP", None)
+                         or op is getattr(C, "POSSESSIVE_REPEAT", None)):
+        raise _NoRelax
     if op is C.LITERAL:
         if _SURR[0] <= av <= _SURR[1]:
             raise Reject("surrogate literal")
@@ -147,6 +152,8 @@ def _node(op, av, flags, relax):
     if op is C.AT:
         m = flags & re.MULTILINE
         if av in (C.AT_BOUNDARY, C.AT_NON_BOUNDARY):
+            if relax is DFA:
+                return "(?-u:\\b)" if av is C.AT_BOUNDARY else "(?-u:\\B)"
             if relax:
                 return ""
             w = _word()
@@ -156,6 +163,8 @@ def _node(op, av, flags, relax):
             return "(?m:^)" if m else "\\A"
         if av is C.AT_BEGINNING_STRING:
             return "\\A"
+        if av is C.AT_END and relax is DFA and not m:
+            raise _NoRelax
         if av is C.AT_END:  # Python $ also matches before a final \n
             return "(?m:$)" if m else "" if relax else "(?=\\n?\\z)"
         if av is C.AT_END_STRING:
@@ -234,9 +243,70 @@ def _consumed(tree, flags):
     return first, rest, width, ahead
 
 
+def _one_char(node, direction, flags):
+    """A one-character lookaround as (class text, negated), or None."""
+    op, av = node
+    if op not in (C.ASSERT, C.ASSERT_NOT) or av[0] != direction or len(av[1]) != 1 \
+            or av[1][0][0] not in (C.LITERAL, C.NOT_LITERAL, C.IN):
+        return None
+    return _emit(av[1], flags, DFA), op is C.ASSERT_NOT
+
+
+def _ascii(tree, flags):
+    """The pattern split for the ASCII matcher in mask.rs, or None if it does not fit:
+    (lookbehind [(text, negated)], may start at 0, X + lookahead, has a lookahead, which may be
+    end of text). End of text is written as byte 0xff, which the matcher appends. Like `_consumed`, the lookahead is consumed, but the lookbehind
+    is checked by the caller, which tries X at each position where it holds."""
+    items = list(tree)
+
+    def alternatives(node):
+        op, av = node
+        if op is C.SUBPATTERN and not av[1] and not av[2] and len(av[3]) == 1:
+            op, av = av[3][0]
+        return [list(a) for a in av[1]] if op is C.BRANCH else [[(op, av)]]
+
+    def side(node, direction):
+        out, edge = [], False
+        for alt in alternatives(node):
+            if len(alt) != 1:
+                return None
+            op, av = alt[0]
+            one = _one_char(alt[0], direction, flags)
+            if one:
+                out.append(one)
+                edge |= one[1]  # a negative lookaround also holds at the edge of the text
+            elif direction < 0 and op is C.ASSERT and av[0] < 0 and all(o is C.LITERAL for o, _ in av[1]):
+                out.append((_emit(av[1], flags, DFA), False))
+            elif op is C.AT and not flags & re.MULTILINE and av in (
+                    (C.AT_BEGINNING, C.AT_BEGINNING_STRING) if direction < 0 else (C.AT_END, C.AT_END_STRING)):
+                edge = True
+            elif op is C.AT and av is (C.AT_BEGINNING_STRING if direction < 0 else C.AT_END_STRING):
+                edge = True
+            else:
+                return None
+        return out, edge
+
+    behind = side(items[0], -1)
+    if behind:
+        items = items[1:]
+    ahead = side(items[-1], 1) if items else None
+    if ahead:
+        items = items[:-1]
+    if not items or P.SubPattern(tree.state, items).getwidth()[0] < 1:
+        return None
+    body = _emit(items, flags, DFA)
+    if ahead:
+        alts = [f"[\\x{{0}}-\\x{{7f}}--[{t}]]" if neg else t for t, neg in ahead[0]]
+        if ahead[1]:
+            alts.append("\\n?(?-u:\\xff)")
+        body = f"(?:{body})(?:{'|'.join(alts)})"
+    anywhere = [("[\\x{0}-\\x{7f}]", False)], True
+    return (*(behind or anywhere), body, bool(ahead), bool(ahead and ahead[1]))
+
+
 def translate(pattern, flags=0):
-    """(exact fancy-regex pattern, relaxed regex-crate superset or None, consumed form or None),
-    or raise Reject."""
+    """(exact fancy-regex pattern, relaxed regex-crate superset or None, consumed form or None,
+    ASCII form or None), or raise Reject."""
     if not isinstance(pattern, str):
         raise Reject("bytes pattern")
     try:
@@ -257,7 +327,11 @@ def translate(pattern, flags=0):
         consumed = _consumed(tree, gflags)
     except (Reject, _NoRelax):
         consumed = None
-    return exact, relaxed, consumed
+    try:
+        ascii_form = _ascii(tree, gflags)
+    except (Reject, _NoRelax):
+        ascii_form = None
+    return exact, relaxed, consumed, ascii_form
 
 
 def compile_masker(masker):

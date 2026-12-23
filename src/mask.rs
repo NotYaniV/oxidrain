@@ -18,6 +18,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 
+use crate::ascii;
+
 // Regex-crate automata are used through `regex_automata::meta` with explicit caches: the regex
 // crate's internal cache pool takes a mutex for every thread but the first, and batch masking
 // runs ~70 searches per line on 7 threads.
@@ -33,7 +35,11 @@ enum Finder {
 }
 
 /// Per-thread search caches: two per rule (first/plain/prefilter, rest).
-pub struct Caches(Vec<[Option<Cache>; 2]>);
+pub struct Caches {
+    general: Vec<[Option<Cache>; 2]>,
+    ascii: ascii::Scratch,
+    out: String,
+}
 
 fn search(re: &MRegex, c: &mut Option<Cache>, s: &str, from: usize) -> Option<(usize, usize)> {
     let c = c.get_or_insert_with(|| re.create_cache());
@@ -100,16 +106,21 @@ impl Finder {
 pub struct Masker {
     // a RegexSet pre-pass to skip rules was tried; slower (union DFA) on Drain3's masks.
     rules: Vec<(Finder, String)>,
+    /// All the rules again, for ASCII lines; None if some rule does not fit.
+    ascii: Option<Vec<ascii::Group>>,
     /// Caches for `apply` callers without their own (per-line path).
     pool: Mutex<Vec<Caches>>,
 }
 
 impl Masker {
-    /// Apply every rule in order. None = backtrack limit hit (or an empty match, which the
+    /// `f` on the masked line. None = backtrack limit hit (or an empty match, which the
     /// translator rules out): the caller re-masks the raw line in Python, so output stays exact.
-    pub fn apply<'a>(&self, line: &'a str) -> Option<Cow<'a, str>> {
+    pub fn apply<T>(&self, line: &str, f: impl FnOnce(&str) -> T) -> Option<T> {
+        if self.rules.is_empty() {
+            return Some(f(line));
+        }
         let mut c = self.pool.lock().ok().and_then(|mut p| p.pop()).unwrap_or_else(|| self.caches());
-        let r = self.apply_with(line, &mut c);
+        let r = self.apply_with(line, &mut c).map(f);
         if let Ok(mut p) = self.pool.lock() {
             p.push(c);
         }
@@ -117,13 +128,33 @@ impl Masker {
     }
 
     pub fn caches(&self) -> Caches {
-        Caches(self.rules.iter().map(|_| [None, None]).collect())
+        Caches {
+            general: self.rules.iter().map(|_| [None, None]).collect(),
+            ascii: ascii::Scratch::default(),
+            out: String::new(),
+        }
     }
 
     /// `apply` with the caller's caches (one `Caches` per thread).
-    pub fn apply_with<'a>(&self, line: &'a str, caches: &mut Caches) -> Option<Cow<'a, str>> {
+    pub fn apply_with<'a>(&self, line: &'a str, caches: &'a mut Caches) -> Option<&'a str> {
+        let Caches { general, ascii, out } = caches;
+        if let Some(groups) = self.ascii.as_ref().filter(|_| line.is_ascii()) {
+            if let Ok(masked) = ascii::mask(groups, line, ascii) {
+                return Some(masked);
+            }
+        }
+        match self.general(line, general)? {
+            Cow::Borrowed(s) => Some(s),
+            Cow::Owned(s) => {
+                *out = s;
+                Some(out)
+            }
+        }
+    }
+
+    fn general<'a>(&self, line: &'a str, caches: &mut [[Option<Cache>; 2]]) -> Option<Cow<'a, str>> {
         let mut cur = Cow::Borrowed(line);
-        for ((finder, repl), c) in self.rules.iter().zip(caches.0.iter_mut()) {
+        for ((finder, repl), c) in self.rules.iter().zip(caches.iter_mut()) {
             let (mut out, mut last) = (String::new(), 0);
             while let Some((a, b)) = finder.find(&cur, last, c).ok()? {
                 if b == a {
@@ -149,13 +180,14 @@ fn value_err(e: impl ToString) -> PyErr {
 #[pymethods]
 impl Masker {
     /// rules: [(exact fancy-regex pattern, relaxed regex-crate pattern or None,
-    /// consumed (first, rest or None, back, ahead) or None, literal replacement)].
+    /// consumed (first, rest or None, back, ahead) or None, ASCII form or None, literal replacement)].
     #[new]
     #[allow(clippy::type_complexity)]
-    fn new(rules: Vec<(String, Option<String>, Option<(String, Option<String>, usize, Option<usize>)>, String)>) -> PyResult<Self> {
+    fn new(rules: Vec<(String, Option<String>, Option<(String, Option<String>, usize, Option<usize>)>, Option<ascii::Form>, String)>) -> PyResult<Self> {
+        let ascii = ascii::Group::all(rules.iter().map(|r| (r.3.as_ref().and_then(ascii::Rule::new), r.4.clone())).collect());
         let rules = rules
             .into_iter()
-            .map(|(exact, relaxed, consumed, repl)| {
+            .map(|(exact, relaxed, consumed, _, repl)| {
                 // Consumed form only if every part compiles on the regex crate (no fancy features).
                 let consumed = consumed.and_then(|(f, r, back, ahead)| {
                     let first = MRegex::new(&f).ok()?;
@@ -183,15 +215,25 @@ impl Masker {
                 Ok((finder, repl))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(Self { rules, pool: Mutex::new(Vec::new()) })
+        Ok(Self { rules, ascii, pool: Mutex::new(Vec::new()) })
+    }
+
+    /// Whether ASCII lines take the fast matcher (for tests).
+    #[getter]
+    fn ascii(&self) -> bool {
+        self.ascii.is_some()
     }
 
     /// Masked line, or None if this line must be masked in Python (lone surrogates, backtrack limit).
     /// An untouched line comes back as the same str object.
     fn mask<'py>(&self, line: &Bound<'py, PyString>) -> Option<Bound<'py, PyString>> {
-        match self.apply(line.to_str().ok()?)? {
-            Cow::Borrowed(_) => Some(line.clone()),
-            Cow::Owned(s) => Some(PyString::new(line.py(), &s)),
-        }
+        let raw = line.to_str().ok()?;
+        self.apply(raw, |masked| {
+            if masked == raw {
+                line.clone()
+            } else {
+                PyString::new(line.py(), masked)
+            }
+        })
     }
 }

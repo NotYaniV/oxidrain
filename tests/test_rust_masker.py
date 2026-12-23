@@ -1,4 +1,5 @@
 """Rust masker vs vendored Python LogMasker: verdict rules and byte-identical output."""
+import json
 import pathlib
 import random
 import re
@@ -26,6 +27,14 @@ ZOO = [
     r"(^|(?<=\s))\w+($|(?=\s))", r"(?<=x)\d+(?=\d)", r"\d+(?=\s|$)", r"\d(?=\d)", r"(?<=ab)c*(?=d|e)",
     r"(?<=\n)a", r"(?m)(?<=a)b$", r"(?<=[0-9])[0-9]", r"((?<=é)|^)\w+((?=\u0301)|\Z)", r"(?<=a|b)\w+?(?=..)",
     r"((?<=[^A-Za-z0-9])|^)(0x[a-f0-9A-F]+)((?=[^A-Za-z0-9])|$)", r"(?<=executed cmd )(\".+?\")",
+    # one-char lookarounds at the edges, negated or not, and text anchors (the ASCII matcher)
+    r"(?<!\d)\d{2}(?!\d)", r"(?<!a)b+", r"o(?![a-z])", r"((?<!\w)|(?<=a))[a-f]+", r"\d+$", r"\d+\Z",
+    r"(?<=[\d\s])\w+?(?=[\s\d]|\Z)", r"[a-z ]+(?=[ \n]|$)", r"(\w+ ?)+(?=\W|$)", r"(?<=[^a])[ab ]+(?=[^b])",
+    r"^\S+", r"\A[a-f0-9]+(?=\s)", r"(a|ab)(c|bcd)?(?=\s|$)", r"\b\d", r"\b[KGTM]?B\b", r"\d+?\B",
+    r"\w+x", r"[0-9a-f]+[xyz]",  # many candidate starts, few matches
+    # Loghub's tuned masks
+    r"blk_-?\d+", r"(\d+\.){3}\d+(:\d+)?", r"([\w-]+\.){2,}[\w-]+", r"(/|)(\d+\.){3}\d+(:\d+)?", r"=\d+",
+    r"0x.*?\s", r"(/[\w-]+)+", r"\b(\-?\+?\d+)\b|\b0[Xx][a-fA-F\d]+\b|\b[a-fA-F\d]{4,}\b", r"<\d+\ssec",
 ]
 if sys.version_info >= (3, 11):
     ZOO += [r"a++b", r"(?>ab|a)c", r"\d*+\w"]
@@ -35,7 +44,13 @@ ALPHABET = "ab xyzfoo0x1fcde executed cmd 0123456789-+_.é́٣\x1c  \n\t'\"@A
 
 def fuzz_lines(n=3000, seed=7):
     rnd = random.Random(seed)
-    return ["".join(rnd.choice(ALPHABET) for _ in range(rnd.randint(0, 40))) for _ in range(n)]
+    lines = ["".join(rnd.choice(ALPHABET) for _ in range(rnd.randint(0, 40))) for _ in range(n)]
+    # ASCII lines take their own path; tokens make long matches likely
+    ascii_lines = [s.encode("ascii", "ignore").decode() for s in lines]
+    words = ["a", "ab", "abcd", "0x1f", "12", "1234", "10.0.0.1", "B", "KB", "xx", "blk_-9", "é", "\n", "executed cmd \"a b\""]
+    seps = ["", " ", " ", "  ", ":", ".", "\n", "-", "=", "_", "/"]
+    tokens = ["".join(rnd.choice(words) + rnd.choice(seps) for _ in range(rnd.randint(0, 9))) for _ in range(n)]
+    return lines + ascii_lines + tokens
 
 
 def dataset_lines():
@@ -47,6 +62,13 @@ def dataset_lines():
 
 def rust(pattern, repl="<#>"):
     return _core.Masker([(*translate(pattern), repl)]).mask
+
+
+def test_common_masks_use_the_ascii_matcher():
+    from_ini = [m["regex_pattern"] for m in json.loads(INI.read_text().split("masking =")[1].split("mask_prefix")[0])]
+    loghub = [r"blk_-?\d+", r"(\d+\.){3}\d+(:\d+)?", r"([\w-]+\.){2,}[\w-]+", r"0x.*?\s", r"(/[\w-]+)+", r"\b[KGTM]?B\b"]
+    for pattern in from_ini + loghub:
+        assert _core.Masker([(*translate(pattern), "<#>")]).ascii, pattern
 
 
 @pytest.mark.parametrize("pattern", ZOO)
