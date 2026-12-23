@@ -1,7 +1,7 @@
 //! Masking for ASCII lines, which is nearly every log line.
 //!
-//! A match can only start where the previous byte satisfies the rule's lookbehind and the current
-//! byte can begin the pattern. One pass over the line finds those positions for every rule at
+//! A match can only start where the previous byte satisfies the rule's lookbehind and the next two
+//! bytes can begin the pattern. One pass over the line finds those positions for every rule at
 //! once; an anchored DFA then runs at each, leftmost first, which is what `re.sub` does. The DFA
 //! is leftmost-first, so it ends where Python's backtracking ends. Patterns that do not fit
 //! (see `_translate._ascii`) and ambiguous lines go to the general matcher in `mask`.
@@ -33,6 +33,8 @@ pub struct Rule {
     starts: Vec<StateID>,
     /// Bytes a match can start with.
     first: Set,
+    /// Bytes that can follow the first one, in or after a match.
+    second: Set,
     /// The DFA consumes a lookahead, which may be the end of the text (`END`).
     looks_ahead: bool,
     at_end: bool,
@@ -109,7 +111,11 @@ impl Rule {
         for (b, f) in first.iter_mut().enumerate() {
             *f = starts.iter().any(|&s| !dfa.is_dead_state(dfa.next_state(s, b as u8)));
         }
-        Some(Self { behind, at_start: *at_start, literal, dfa, starts, first, looks_ahead: *looks_ahead, at_end: *at_end })
+        let mut after: Vec<StateID> = (0..128 * starts.len()).map(|i| dfa.next_state(starts[i / 128], (i % 128) as u8)).collect();
+        after.sort_unstable();
+        after.dedup();
+        let second = std::array::from_fn(|b| after.iter().any(|&s| !dfa.is_dead_state(dfa.next_state(s, b as u8))));
+        Some(Self { behind, at_start: *at_start, literal, dfa, starts, first, second, looks_ahead: *looks_ahead, at_end: *at_end })
     }
 
     /// End of the match starting at `at`. Err: ambiguous, or `budget` (bytes to look at) spent.
@@ -120,21 +126,26 @@ impl Rule {
         }
         let mut state = self.starts[if at == 0 { 128 } else { text[at - 1] as usize }];
         let mut end = None;
-        let tail = if self.at_end { &[END][..] } else { &[] };
         let mut i = at;
-        // Match states are reached one byte late.
-        for &b in text[at..].iter().chain(tail) {
+        // Match states are reached one byte late. True: dead (there are no quit states).
+        let mut step = |b: u8, i: usize| {
             state = self.dfa.next_state(state, b);
             if self.dfa.is_special_state(state) {
                 if !self.dfa.is_match_state(state) {
-                    break; // dead: there are no quit states
+                    return true;
                 }
                 end = Some(i);
             }
+            false
+        };
+        while i < text.len() && !step(text[i], i) {
             i += 1;
         }
-        if i == text.len() + tail.len() && self.dfa.is_match_state(self.dfa.next_eoi_state(state)) {
-            end = Some(i);
+        if i == text.len() && !(self.at_end && step(END, i)) {
+            i += usize::from(self.at_end);
+            if self.dfa.is_match_state(self.dfa.next_eoi_state(state)) {
+                end = Some(i);
+            }
         }
         *budget = budget.checked_sub(i - at).ok_or(())?;
         // Give back the lookahead: one byte, or an optional newline and END.
@@ -149,8 +160,8 @@ impl Rule {
 /// Up to eight rules whose candidate starts are found together, one bit per rule.
 pub struct Group {
     rules: Vec<(Rule, String)>,
-    first: [u8; 128],
-    behind: [u8; 128],
+    /// By byte, one bit per rule: `first`, then from bit 8 `behind`, then from bit 16 `second`.
+    table: [u32; 128],
     at_start: u8,
     /// Per rule: the rules that can start with a byte of its replacement.
     added: Vec<u8>,
@@ -173,11 +184,11 @@ impl Group {
         while !rules.is_empty() {
             let rest = rules.split_off(rules.len().min(8));
             let bits = |f: &dyn Fn(&Rule) -> bool| rules.iter().enumerate().fold(0, |m, (i, (r, _))| m | u8::from(f(r)) << i);
-            let first = std::array::from_fn(|b| bits(&|r| r.first[b]));
-            let behind = std::array::from_fn(|b| bits(&|r| r.behind[b]));
+            let table: [u32; 128] =
+                std::array::from_fn(|b| u32::from_le_bytes([bits(&|r| r.first[b]), bits(&|r| r.behind[b]), bits(&|r| r.second[b]), 0]));
             let at_start = bits(&|r| r.at_start);
-            let added = rules.iter().map(|(_, repl)| repl.bytes().fold(0, |m, b| m | first[b as usize])).collect();
-            out.push(Group { rules, first, behind, at_start, added });
+            let added = rules.iter().map(|(_, repl)| repl.bytes().fold(0, |m, b| m | table[b as usize] as u8)).collect();
+            out.push(Group { rules, table, at_start, added });
             rules = rest;
         }
         Some(out)
@@ -187,16 +198,20 @@ impl Group {
     /// text, wherever it is.
     fn scan(&self, text: &[u8], starts: &mut Vec<u8>) -> u8 {
         starts.clear();
-        let (mut seen, mut behind) = (0, self.at_start);
-        starts.extend(text.iter().map(|&b| {
-            let b = (b & 127) as usize;
-            let first = self.first[b];
-            let start = first & behind;
-            behind = self.behind[b];
-            seen |= first;
-            start
+        let Some((&b, rest)) = text.split_first() else { return 0 };
+        let of = |b: u8| self.table[(b & 127) as usize];
+        let (mut behind, mut cur) = (u32::from(self.at_start), of(b));
+        let mut seen = cur;
+        starts.extend(rest.iter().map(|&b| {
+            let next = of(b);
+            let start = behind & cur & next >> 16;
+            behind = cur >> 8;
+            cur = next;
+            seen |= next;
+            start as u8
         }));
-        seen
+        starts.push((behind & cur) as u8);
+        seen as u8
     }
 }
 
