@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/NotYaniV/oxidrain/actions/workflows/ci.yml/badge.svg)](https://github.com/NotYaniV/oxidrain/actions/workflows/ci.yml)
 
-**[Drain3](https://github.com/logpai/Drain3) log template mining with a Rust core. Same templates, up to 110x the throughput.**
+**[Drain3](https://github.com/logpai/Drain3) log template mining with a Rust core. Same templates, about 5x to 25x faster per line in [our benchmarks](#benchmarks).**
 
 It turns raw log lines into templates:
 
@@ -11,26 +11,41 @@ user alice logged in from 10.0.0.1   ─┐
 user bob logged in from 10.0.0.2     ─┴─►  user <*> logged in from <IP>
 ```
 
-oxidrain is an unofficial, independent project. It keeps Drain3's Python API and is tested line by line against the real drain3 0.9.11.
+oxidrain is an unofficial, independent project. It keeps Drain3's Python API, with a few [differences](#differences-from-drain3), and is tested line by line against the real drain3 0.9.11.
 
 > **Status: alpha.** The API may change before 1.0.
 
 ## Benchmarks
 
-| Case | drain3 0.9.11 (lines/s) | oxidrain (lines/s) | Speedup |
+Speedup over drain3 0.9.11. The gain depends on your logs, masks and hardware, so measure on your own data.
+
+**Per line** compares one thread with one thread. **Batch** compares `add_log_messages`, which can use every core, with drain3's single-threaded loop, because drain3 has no batch API.
+
+### Windows, five full-size logs
+
+| Config | Per line | Batch |
+|---|---:|---:|
+| No masks | 6.1x (4.7x to 7.8x) | 22x (18x to 29x) |
+| Drain3's example `drain3.ini` | 9.3x (4.8x to 13x) | 49x (24x to 83x) |
+| Loghub's tuned settings per dataset | 7.5x (6.3x to 9.7x) | 29x (26x to 36x) |
+
+Each cell is the geometric mean, then the lowest and highest log. Ryzen 7 5800H (8 cores), Python 3.13, oxidrain 0.1.0, median of 3 runs on the first 52,000 to 60,000 lines of the Loghub-2.0 Apache, BGL, Hadoop, HPC and OpenSSH logs. These runs are short and noisy: the slowest took up to 2.8 times as long as the fastest.
+
+A sixth log, HealthApp, is left out as an outlier. Without masks, drain3 drops to about 1,500 lines/s there and oxidrain was 109x faster per line.
+
+### Apple M3, mixed samples
+
+| Case | drain3 (lines/s) | oxidrain (lines/s) | Speedup |
 |---|---:|---:|---:|
-| Batch, no masks | 77k | 8.51M | **110x** |
-| Batch, `examples/drain3.ini` masks | 34k | 2.30M | **68x** |
-| Per line, no masks | 77k | 1.97M | 25x |
-| Per line, `examples/drain3.ini` masks | 34k | 496k | 15x |
-| Per line, in-memory persistence, saving on every change | 1.0k | 6.7k | 6.5x |
+| Per line, no masks | 77k | 1.89M | 25x |
+| Per line, Drain3's example `drain3.ini` | 31k | 359k | 11x |
+| Per line, in-memory persistence, saving on every change | 1.0k | 6.6k | 6.6x |
+| Batch, no masks | 77k | 7.75M | 101x |
+| Batch, Drain3's example `drain3.ini` | 31k | 2.19M | 70x |
 
-Apple M-series (4 performance + 4 efficiency cores), free-threaded Python 3.14, 96,000 lines: 16 [Loghub](https://github.com/logpai/loghub) samples of 2,000 lines, repeated three times. Best of 5 runs; the persistence row is a single run over 32,000 lines. `bench.py` prints the median and the range, so compare these figures with the top of its range.
+8 cores (4 performance, 4 efficiency), free-threaded Python 3.14, oxidrain 0.1.1, median of 5 runs. The persistence row is a single run. The input is 16 [Loghub](https://github.com/logpai/loghub) samples of 2,000 lines, repeated three times. That mix suits batch mode, which trains lines with different token counts in parallel. Logs whose lines are mostly the same length gain less.
 
-- **Batch rows use every core.** Drain3 has no batch API, so its number there is its single-threaded per-line loop. The per-line rows compare one thread with one thread.
-- Every number includes the Python call overhead.
-
-Reproduce it with `sh scripts/fetch_loghub.sh`, `pip install drain3`, then `python bench/bench.py --runs 5`.
+Reproduce this table with `sh scripts/fetch_loghub.sh`, `pip install drain3`, then `python bench/bench.py --runs 5`.
 
 ## Install
 
@@ -38,7 +53,7 @@ Reproduce it with `sh scripts/fetch_loghub.sh`, `pip install drain3`, then `pyth
 pip install oxidrain
 ```
 
-There are wheels for Python 3.10 to 3.14 and free-threaded 3.14, on Linux and macOS (x86-64 and ARM). Anywhere else, pip builds from source and needs a [Rust toolchain](https://rustup.rs) (1.82+).
+There are wheels for Python 3.10 to 3.14 and free-threaded 3.14, on Linux (glibc) and macOS, both x86-64 and ARM, and on 64-bit x86 Windows from 0.1.1. Anywhere else, pip builds from source and needs a [Rust toolchain](https://rustup.rs) (1.82+).
 
 Redis and Kafka persistence are extras: `pip install "oxidrain[redis]"` or `"oxidrain[kafka]"`. There are no other runtime dependencies.
 
@@ -73,7 +88,7 @@ miner.extract_parameters("user <*> logged in from <IP>", "user alice logged in f
 
 ## Migrate from Drain3
 
-Change `drain3` to `oxidrain` in your imports. Existing snapshots load as they are, and drain3 can load the ones oxidrain writes.
+Change `drain3` to `oxidrain` in your imports. Drain3 0.9 snapshots load as they are, up to the [size limit](#known-limits), and drain3 0.9.11 can load the ones oxidrain writes.
 
 If the import is inside a dependency you can't edit, alias it at startup, before anything imports `drain3`:
 
@@ -88,9 +103,11 @@ The parity suite runs real drain3 0.9.11 in a separate environment and compares 
 
 - cluster ids, sizes, change types and templates
 - `match` under all three search strategies
-- `extract_parameters` and `print_tree`
+- `print_tree`, and `extract_parameters` with Drain3's example masks
 - eviction order under `max_clusters`
-- snapshots written by either library and loaded by the other
+- snapshots written by either library and loaded by the other, under three of the configurations
+
+A separate one-off run compared `add_log_message` results, batch cluster ids and final templates on 11 full-size Loghub-2.0 logs (6.6 million lines) under three configurations. It found no differences, with 0.1.0 on Windows or 0.1.1 on macOS.
 
 ## Differences from Drain3
 
@@ -108,10 +125,10 @@ The parity suite runs real drain3 0.9.11 in a separate environment and compares 
 - A `TemplateMiner` can't be pickled or deep-copied yet. Use a snapshot to move state between processes.
 - Training calls on one miner run one at a time. Threads can share a miner, but adding threads doesn't make training faster; use `add_log_messages` for that.
 - Mask patterns that can't be translated to Rust exactly run in Python's `re`: same output, slower. `miner.masking_backend` tells you which one is active.
-- A mask that backtracks badly, such as `(a+)+$`, can hang on a hostile line when it runs in Python's `re`, as it can in Drain3. Python can't interrupt it. If you don't control the log source, keep `miner.masking_backend` at `"rust"` and cap line length before mining. The Rust backend avoids most such hangs, but not all: a line that hits its backtrack limit is retried in Python.
+- A mask that backtracks badly, such as `(a+)+$`, can hang on a hostile line when it runs in Python's `re`, as it can in Drain3. Python can't interrupt it. If you don't control the log source, keep `miner.masking_backend` at `"rust"` and cap line length before mining. The Rust backend avoids many such hangs, but not all: a line that hits its backtrack limit is retried in Python.
 - Snapshots over 256 MB (stored size or JSON text) are refused on load. Raise `OXIDRAIN_MAX_SNAPSHOT_BYTES` if yours are bigger.
 - With `max_clusters`, a batch that would evict clusters trains on one thread to stay exact.
-- Not tested on Windows yet.
+- The parity suite runs on Linux only. CI runs the other tests on Linux, Windows and Intel macOS; the ARM macOS wheels are built there but not tested.
 
 ## Develop
 

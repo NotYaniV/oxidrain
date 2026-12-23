@@ -1,0 +1,2 @@
+# Same bytes on every platform: CRLF would break scripts/*.sh and change the test logs
+* -text
