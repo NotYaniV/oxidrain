@@ -25,13 +25,13 @@ Speedup over drain3 0.9.11. The gain depends on your logs, masks and hardware, s
 
 | Config | Per line | Batch |
 |---|---:|---:|
-| No masks | 6.1x (4.7x to 7.8x) | 22x (18x to 29x) |
-| Drain3's example `drain3.ini` | 9.3x (4.8x to 13x) | 49x (24x to 83x) |
-| Loghub's tuned settings per dataset | 7.5x (6.3x to 9.7x) | 29x (26x to 36x) |
+| No masks | 6.2x (5.8x to 7.0x) | 20x (18x to 22x) |
+| Drain3's example `drain3.ini` | 10x (7.8x to 12x) | 49x (36x to 59x) |
+| Loghub's tuned settings per dataset | 7.2x (5.1x to 9.5x) | 27x (19x to 40x) |
 
-Each cell is the geometric mean, then the lowest and highest log. Ryzen 7 5800H (8 cores), Python 3.13, oxidrain 0.1.0, median of 3 runs on the first 52,000 to 60,000 lines of the Loghub-2.0 Apache, BGL, Hadoop, HPC and OpenSSH logs. These runs are short and noisy: the slowest took up to 2.8 times as long as the fastest.
+Each cell is the geometric mean, then the lowest and highest log. Ryzen 7 5800H (8 cores), Python 3.13, oxidrain 0.1.1, median of 3 runs on the first 52,000 to 60,000 lines of the Loghub-2.0 Apache, BGL, Hadoop, HPC and OpenSSH logs. Repeated per-line runs differed by less than 10%. Batch runs are short, and the slowest took up to 1.5 times as long as the fastest.
 
-A sixth log, HealthApp, is left out as an outlier. Without masks, drain3 drops to about 1,500 lines/s there and oxidrain was 109x faster per line.
+A sixth log, HealthApp, is left out as an outlier. Without masks, drain3 drops to about 3,700 lines/s there and oxidrain was 111x faster per line.
 
 ### Apple M3, mixed samples
 
@@ -107,7 +107,7 @@ The parity suite runs real drain3 0.9.11 in a separate environment and compares 
 - eviction order under `max_clusters`
 - snapshots written by either library and loaded by the other, under three of the configurations
 
-A separate one-off run compared `add_log_message` results, batch cluster ids and final templates on 11 full-size Loghub-2.0 logs (6.6 million lines) under three configurations. It found no differences, with 0.1.0 on Windows or 0.1.1 on macOS.
+A separate one-off run compared `add_log_message` results, batch cluster ids and final templates on 11 full-size Loghub-2.0 logs (6.6 million lines) under three configurations. It found no differences with 0.1.1 on Windows or macOS.
 
 ## Differences from Drain3
 
